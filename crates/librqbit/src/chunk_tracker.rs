@@ -248,6 +248,11 @@ impl ChunkTracker {
             .filter_map(|id| self.lengths.validate_piece_index(id))
     }
 
+    pub(crate) fn is_selected_piece_queued(&self, piece: ValidPieceIndex) -> bool {
+        let index = piece.get_usize();
+        self.selected[index] && self.queue_pieces[index]
+    }
+
     pub(crate) fn is_piece_have(&self, id: ValidPieceIndex) -> bool {
         self.have.as_slice()[id.get() as usize]
     }

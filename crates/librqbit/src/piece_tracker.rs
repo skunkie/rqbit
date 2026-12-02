@@ -359,9 +359,8 @@ impl PieceTracker {
         // 3. Try reserve from priority_pieces then queued pieces
         // First check priority pieces that aren't already downloaded or in-flight
         for piece in &mut req.priority_pieces {
-            if !self.chunks.is_piece_have(piece)
+            if self.needs_blocks(piece)
                 && !self.inflight.contains_key(&piece)
-                && !self.checking.contains(&piece)
                 && (req.peer_has_piece)(piece)
                 && (req.can_reserve)(piece)
             {
@@ -470,9 +469,7 @@ impl PieceTracker {
         R: FnMut(ValidPieceIndex) -> bool,
     {
         let wanted = |tracker: &Self, piece: ValidPieceIndex| {
-            !tracker.chunks.is_piece_have(piece)
-                && !tracker.checking.contains(&piece)
-                && (req.peer_has_piece)(piece)
+            tracker.needs_blocks(piece) && (req.peer_has_piece)(piece)
         };
         let mut tiers: Vec<u8> = req.shared_pieces.iter().map(|&(_, tier)| tier).collect();
         tiers.sort_unstable();
@@ -693,8 +690,11 @@ impl PieceTracker {
         self.inflight.keys().copied()
     }
 
+    pub(crate) fn needs_blocks(&self, piece: ValidPieceIndex) -> bool {
+        !self.chunks.is_piece_have(piece) && !self.checking.contains(&piece)
+    }
+
     /// Check if a piece is currently in-flight.
-    #[allow(dead_code)]
     pub fn is_inflight(&self, piece: ValidPieceIndex) -> bool {
         self.inflight.contains_key(&piece)
     }

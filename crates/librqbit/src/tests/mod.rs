@@ -1,6 +1,7 @@
 mod e2e;
 mod e2e_another_local_client;
 mod e2e_dht;
+mod e2e_have;
 mod e2e_idle_peers;
 mod e2e_shared_pieces;
 mod e2e_stop;

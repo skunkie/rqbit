@@ -1657,27 +1657,29 @@ impl PeerHandler {
     }
 
     fn on_have(&self, have: u32) {
-        self.state
+        let Some(piece) = self.state.lengths.validate_piece_index(have) else {
+            warn!(
+                id = self.state.shared.id,
+                info_hash = ?self.state.shared.info_hash,
+                addr = ?self.addr,
+                "received have {} out of range",
+                have
+            );
+            return;
+        };
+
+        let updated = self
+            .state
             .peers
             .with_live_mut(self.addr, "on_have", |live| {
-                // If bitfield wasn't allocated yet, let's do it. Some clients start empty so they never
-                // send bitfields.
-                if live.bitfield.is_empty() {
+                // Some clients send their first HAVE without a bitfield.
+                let initialized = live.bitfield.is_empty();
+                if initialized {
                     live.bitfield = make_piece_bitfield(&self.state.lengths);
                 }
-                match live.bitfield.get_mut(have as usize) {
-                    Some(mut v) => *v = true,
-                    None => {
-                        warn!(
-                            id = self.state.shared.id,
-                            info_hash = ?self.state.shared.info_hash,
-                            addr = ?self.addr,
-                            "received have {} out of range",
-                            have
-                        );
-                        return;
-                    }
-                };
+                if live.bitfield.replace(piece.get_usize(), true) {
+                    return None;
+                }
                 trace!("updated bitfield with have={}", have);
                 self.state
                     .peers
@@ -1685,8 +1687,57 @@ impl PeerHandler {
                 if live.seeder {
                     debug!("peer has full torrent");
                 }
+                Some(initialized)
+            })
+            .flatten();
+
+        if let Some(initialized) = updated {
+            if initialized {
+                self.on_bitfield_notify.notify_waiters();
+            }
+            // Reuse the per-peer notification the request loop already
+            // registers before selecting. A choked peer rechecks on UNCHOKE.
+            if !self.is_choked() && self.should_recheck_announced_piece(piece) {
+                self.notify_request_slots_changed();
+            }
+        }
+    }
+
+    fn should_recheck_announced_piece(&self, piece: ValidPieceIndex) -> bool {
+        // Probe only the announced piece. Selection itself may reserve storage
+        // and take a write lock. Changes to the selection already wake peers.
+        let locked = self.state.lock_read("piece announced");
+        let Ok(pieces) = locked.get_pieces() else {
+            return false;
+        };
+        if !pieces.needs_blocks(piece) {
+            return false;
+        }
+
+        let queued = pieces.chunks().is_selected_piece_queued(piece);
+        let Some(selector) = self.state.shared.options.piece_selector.as_deref() else {
+            return queued
+                || (!pieces.is_inflight(piece)
+                    && self.state.streams.wants_piece(&self.state.lengths, piece));
+        };
+
+        if queued && selector.download_other_pieces() {
+            return true;
+        }
+        let mut wanted = false;
+        if !pieces.is_inflight(piece) {
+            selector.priority_pieces(&mut |p| {
+                wanted = p == piece;
+                !wanted
             });
-        self.on_bitfield_notify.notify_waiters();
+        }
+        if !wanted {
+            selector.shared_pieces(&mut |p, _| {
+                wanted = p == piece;
+                !wanted
+            });
+        }
+        wanted
     }
 
     fn on_bitfield(&self, bitfield: ByteBufOwned) -> anyhow::Result<()> {

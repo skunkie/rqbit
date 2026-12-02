@@ -1,6 +1,7 @@
 use std::{
     collections::VecDeque,
     io::SeekFrom,
+    ops::Range,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -38,13 +39,18 @@ impl StreamState {
         lengths.compute_current_piece(self.position, self.file_abs_offset)
     }
 
-    fn queue<'a>(&self, lengths: &'a Lengths) -> impl Iterator<Item = ValidPieceIndex> + use<'a> {
+    fn piece_range(&self, lengths: &Lengths) -> Range<u32> {
         let start = self.file_abs_offset + self.position;
         let end = (start + PER_STREAM_BUF_DEFAULT).min(self.file_abs_offset + self.file_len);
-        let dpl = lengths.default_piece_length();
-        let start_id = (start / dpl as u64).try_into().unwrap();
-        let end_id = end.div_ceil(dpl as u64).try_into().unwrap();
-        (start_id..end_id).filter_map(|i| lengths.validate_piece_index(i))
+        let piece_len = u64::from(lengths.default_piece_length());
+        let start_id = (start / piece_len).try_into().unwrap();
+        let end_id = end.div_ceil(piece_len).try_into().unwrap();
+        start_id..end_id
+    }
+
+    fn queue<'a>(&self, lengths: &'a Lengths) -> impl Iterator<Item = ValidPieceIndex> + use<'a> {
+        self.piece_range(lengths)
+            .filter_map(|i| lengths.validate_piece_index(i))
     }
 }
 
@@ -64,6 +70,12 @@ impl TorrentStreams {
             let vm = s.value_mut();
             vm.waker = Some(waker);
         }
+    }
+
+    pub(crate) fn wants_piece(&self, lengths: &Lengths, piece: ValidPieceIndex) -> bool {
+        self.streams
+            .iter()
+            .any(|stream| stream.piece_range(lengths).contains(&piece.get()))
     }
 
     // Interleave 1st, 2nd etc pieces from each active stream in turn until they get 1/10th of the file .
@@ -418,5 +430,64 @@ impl FileStream {
 
     pub fn is_empty(&self) -> bool {
         self.file_len == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn piece_demand_follows_the_active_stream_ranges() -> anyhow::Result<()> {
+        let piece_len = 16 * 1024;
+        let span = u64::from(piece_len);
+        let window = u32::try_from(PER_STREAM_BUF_DEFAULT / span)?;
+        let lengths = Lengths::new(PER_STREAM_BUF_DEFAULT + 4 * span, piece_len)?;
+        let streams = TorrentStreams::default();
+        streams.streams.insert(
+            0,
+            StreamState {
+                file_id: 0,
+                file_abs_offset: span / 2,
+                file_len: PER_STREAM_BUF_DEFAULT + span,
+                position: 0,
+                waker: None,
+            },
+        );
+        streams.streams.insert(
+            1,
+            StreamState {
+                file_id: 1,
+                file_abs_offset: PER_STREAM_BUF_DEFAULT + 2 * span,
+                file_len: span,
+                position: 0,
+                waker: None,
+            },
+        );
+        for (index, wanted) in [
+            (0, true),
+            (window, true),
+            (window + 1, false),
+            (window + 2, true),
+            (window + 3, false),
+        ] {
+            let piece = lengths.try_validate_piece_index(index)?;
+            assert_eq!(
+                streams.wants_piece(&lengths, piece),
+                wanted,
+                "piece {index}"
+            );
+            assert_eq!(
+                streams.iter_next_pieces(&lengths).any(|p| p == piece),
+                wanted
+            );
+        }
+        streams
+            .streams
+            .get_mut(&0)
+            .context("the first stream")?
+            .position = span;
+        assert!(!streams.wants_piece(&lengths, lengths.try_validate_piece_index(0)?));
+        Ok(())
     }
 }
