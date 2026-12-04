@@ -276,10 +276,7 @@ impl ChunkTracker {
 
     pub fn mark_piece_downloaded(&mut self, idx: ValidPieceIndex) {
         let id = idx.get() as usize;
-        // While its hash was being checked the piece was neither in-flight nor have, and
-        // anything that queues "selected and not have" - update_only_files() re-selecting
-        // its file - queued it. A piece we have is not one a peer should be handed, so
-        // whatever queued it in that window is undone here.
+        // A completed piece is no longer eligible for queued downloads.
         self.queue_pieces.set(id, false);
         if !self.have.as_slice()[id] {
             self.have.as_slice_mut().set(id, true);
@@ -375,10 +372,12 @@ impl ChunkTracker {
         Some(ChunkMarkingResult::NotCompleted)
     }
 
+    /// Queue newly selected pieces that are not already active in the caller.
     pub fn update_only_files(
         &mut self,
         file_infos: &FileInfos,
         new_only_files: &HashSet<usize>,
+        can_requeue: impl Fn(ValidPieceIndex) -> bool,
     ) -> anyhow::Result<HaveNeededSelected> {
         let selected = compute_selected_pieces(
             &self.lengths,
@@ -387,7 +386,7 @@ impl ChunkTracker {
         );
         let prev_selected = std::mem::replace(&mut self.selected, selected);
 
-        // prev_selected=false and selected=true and have=false: requeue the piece
+        // Queue newly selected pieces while preserving active downloads.
         {
             let mut b = BF::from_boxed_slice(
                 vec![0u8; self.lengths.piece_bitfield_bytes()].into_boxed_slice(),
@@ -402,13 +401,15 @@ impl ChunkTracker {
 
             for idx in b.iter_ones() {
                 #[allow(clippy::cast_possible_truncation)]
-                if let Some(idx) = self.lengths.validate_piece_index(idx as u32) {
+                if let Some(idx) = self.lengths.validate_piece_index(idx as u32)
+                    && can_requeue(idx)
+                {
                     self.mark_piece_broken_if_not_have(idx);
                 }
             }
         }
 
-        // selected=false, have=false: don't need the piece, and don't have it - cancel downloading it
+        // Clear queue entries for unselected pieces that are still missing.
         {
             // TODO: is there a better way to write this?
             // self.queue_pieces &= self.have | self.selected;
@@ -626,7 +627,7 @@ mod tests {
 
         // Select all file, no changes.
         assert_eq!(
-            ct.update_only_files(&all_files, &HashSet::from_iter([0, 1, 2, 3]))
+            ct.update_only_files(&all_files, &HashSet::from_iter([0, 1, 2, 3]), |_| true)
                 .unwrap(),
             HaveNeededSelected {
                 have_bytes: 0,
@@ -640,7 +641,7 @@ mod tests {
         // Select only the first file.
         println!("Select only the first file.");
         assert_eq!(
-            ct.update_only_files(&all_files, &HashSet::from_iter([0]))
+            ct.update_only_files(&all_files, &HashSet::from_iter([0]), |_| true)
                 .unwrap(),
             HaveNeededSelected {
                 have_bytes: 0,
@@ -654,7 +655,7 @@ mod tests {
 
         // Select only the second file.
         assert_eq!(
-            ct.update_only_files(&all_files, &HashSet::from_iter([1]))
+            ct.update_only_files(&all_files, &HashSet::from_iter([1]), |_| true)
                 .unwrap(),
             HaveNeededSelected {
                 have_bytes: 0,
@@ -668,7 +669,7 @@ mod tests {
 
         // Select only the third file (zero sized one!).
         assert_eq!(
-            ct.update_only_files(&all_files, &HashSet::from_iter([2]))
+            ct.update_only_files(&all_files, &HashSet::from_iter([2]), |_| true)
                 .unwrap(),
             HaveNeededSelected {
                 have_bytes: 0,
@@ -682,7 +683,7 @@ mod tests {
 
         // Select only the fourth file.
         assert_eq!(
-            ct.update_only_files(&all_files, &HashSet::from_iter([3]))
+            ct.update_only_files(&all_files, &HashSet::from_iter([3]), |_| true)
                 .unwrap(),
             HaveNeededSelected {
                 have_bytes: 0,
@@ -696,7 +697,7 @@ mod tests {
 
         // Select first and last file
         assert_eq!(
-            ct.update_only_files(&all_files, &HashSet::from_iter([0, 3]))
+            ct.update_only_files(&all_files, &HashSet::from_iter([0, 3]), |_| true)
                 .unwrap(),
             HaveNeededSelected {
                 have_bytes: 0,
@@ -710,7 +711,7 @@ mod tests {
 
         // Select all files
         assert_eq!(
-            ct.update_only_files(&all_files, &HashSet::from_iter([0, 1, 2, 3]))
+            ct.update_only_files(&all_files, &HashSet::from_iter([0, 1, 2, 3]), |_| true)
                 .unwrap(),
             HaveNeededSelected {
                 have_bytes: 0,
@@ -723,12 +724,8 @@ mod tests {
         assert!(ct.queue_pieces[2]);
     }
 
-    // Between its last chunk arriving and its hash passing, a piece is neither queued,
-    // in-flight nor have. update_only_files() sees "selected and not have" and queues it,
-    // and the hash then passes: without this, the piece is have AND queued, and the next
-    // peer to ask is handed a piece we have.
     #[test]
-    fn test_a_piece_queued_during_its_hash_check_is_dequeued_when_it_passes() {
+    fn test_marking_a_piece_downloaded_clears_its_queue_bit() {
         let piece_len = CHUNK_SIZE * 2;
         let l = Lengths::new(piece_len as u64 * 3, piece_len).unwrap();
         let files = vec![FileInfo {
@@ -745,18 +742,8 @@ mod tests {
         let mut ct = ChunkTracker::new(have.into_dyn(), selected, l, &files).unwrap();
         let p0 = l.validate_piece_index(0).unwrap();
 
-        // A peer takes the piece, delivers all of it, and the hash check starts: it is
-        // out of the queue and, in the real thing, just out of the in-flight map too.
-        ct.reserve_needed_piece(p0);
-        assert!(!ct.queue_pieces[0]);
-
-        // Meanwhile the user deselects the file and selects it again.
-        ct.update_only_files(&files, &HashSet::new()).unwrap();
-        ct.update_only_files(&files, &HashSet::from_iter([0]))
-            .unwrap();
         assert!(ct.queue_pieces[0]);
 
-        // The hash passes.
         ct.mark_piece_downloaded(p0);
         assert!(ct.is_piece_have(p0));
         assert!(

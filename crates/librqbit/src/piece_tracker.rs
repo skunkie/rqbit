@@ -368,8 +368,7 @@ impl PieceTracker {
             }
         }
 
-        // Then check naturally ordered queued pieces
-        // Note: iter_queued_pieces only returns pieces in queue_pieces (not in-flight)
+        // Then check naturally ordered queued pieces.
         let queued: Vec<_> = if req.queued_pieces {
             self.chunks
                 .iter_queued_pieces(req.file_priorities, req.file_infos)
@@ -379,7 +378,11 @@ impl PieceTracker {
         };
 
         for piece in queued {
-            if (req.peer_has_piece)(piece) && (req.can_reserve)(piece) {
+            if self.needs_blocks(piece)
+                && !self.inflight.contains_key(&piece)
+                && (req.peer_has_piece)(piece)
+                && (req.can_reserve)(piece)
+            {
                 return self.reserve_piece(piece, req.peer);
             }
         }
@@ -721,7 +724,10 @@ impl PieceTracker {
         file_infos: &FileInfos,
         new_only_files: &HashSet<usize>,
     ) -> anyhow::Result<crate::chunk_tracker::HaveNeededSelected> {
-        self.chunks.update_only_files(file_infos, new_only_files)
+        self.chunks
+            .update_only_files(file_infos, new_only_files, |piece| {
+                !self.inflight.contains_key(&piece) && !self.checking.contains(&piece)
+            })
     }
 
     /// Update per-file have bytes when a piece completes. Returns remaining bytes for the file.
@@ -1779,6 +1785,90 @@ mod tests {
         match result {
             AcquireResult::Reserved(p) => assert_eq!(p.get(), 0),
             _ => panic!("Expected to reserve piece 0 after into_chunks"),
+        }
+    }
+
+    #[test]
+    fn reselecting_a_file_preserves_its_inflight_and_checking_pieces() {
+        use librqbit_core::constants::CHUNK_SIZE;
+
+        let piece_length = CHUNK_SIZE * 2;
+        let file_infos = vec![crate::file_info::FileInfo {
+            relative_filename: "file.bin".into(),
+            offset_in_torrent: 0,
+            len: u64::from(piece_length),
+            piece_range: 0..1,
+            attrs: Default::default(),
+        }];
+        let file_priorities = make_default_file_priorities(&file_infos);
+        let acquire = |tracker: &mut PieceTracker, peer_id| {
+            tracker.acquire_piece(AcquireRequest {
+                peer: peer(peer_id),
+                peer_avg_time: None,
+                priority_pieces: std::iter::empty(),
+                file_priorities: &file_priorities,
+                file_infos: &file_infos,
+                peer_has_piece: |_| true,
+                can_steal: |_| true,
+                can_reserve: |_| true,
+                queued_pieces: true,
+                shared_pieces: &[],
+            })
+        };
+        let block = vec![0; CHUNK_SIZE as usize];
+        for checking in [true, false] {
+            let lengths = Lengths::new(u64::from(piece_length), piece_length).unwrap();
+            let have = BF::from_boxed_slice(vec![0].into_boxed_slice());
+            let selected = BF::from_boxed_slice(vec![0x80].into_boxed_slice());
+            let chunks =
+                ChunkTracker::new(have.into_dyn(), selected, lengths, &file_infos).unwrap();
+            let mut tracker = PieceTracker::new(chunks);
+            let AcquireResult::Reserved(piece) = acquire(&mut tracker, 1) else {
+                panic!("expected the first peer to reserve the piece");
+            };
+            let first = Piece::from_data(0, 0, &block[..]);
+            let last = Piece::from_data(0, CHUNK_SIZE, &block[..]);
+            assert!(matches!(
+                tracker.mark_chunk_downloaded(&first),
+                Some(ChunkMarkingResult::NotCompleted)
+            ));
+            if checking {
+                assert!(matches!(
+                    tracker.mark_chunk_downloaded(&last),
+                    Some(ChunkMarkingResult::Completed)
+                ));
+                assert_eq!(tracker.take_inflight(piece).unwrap().peer, peer(1));
+            }
+
+            tracker
+                .update_only_files(&file_infos, &HashSet::new())
+                .unwrap();
+            tracker
+                .update_only_files(&file_infos, &HashSet::from([0]))
+                .unwrap();
+
+            assert!(
+                matches!(acquire(&mut tracker, 2), AcquireResult::NoneAvailable),
+                "reselection handed a second peer a piece that was still active (checking={checking})"
+            );
+            let received = if checking { piece_length } else { CHUNK_SIZE };
+            assert_eq!(tracker.chunks().received_bytes(piece), u64::from(received));
+
+            if checking {
+                tracker.mark_piece_hash_failed(piece);
+                assert!(matches!(
+                    acquire(&mut tracker, 2),
+                    AcquireResult::Reserved(ready) if ready == piece
+                ));
+            } else {
+                assert!(matches!(
+                    tracker.mark_chunk_downloaded(&last),
+                    Some(ChunkMarkingResult::Completed)
+                ));
+                assert_eq!(tracker.take_inflight(piece).unwrap().peer, peer(1));
+                tracker.mark_piece_hash_ok(piece);
+                assert!(tracker.chunks().is_piece_have(piece));
+            }
         }
     }
 
