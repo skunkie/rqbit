@@ -135,6 +135,23 @@ async fn a_bitfield_claiming_missing_pieces_falls_back_to_the_full_check() -> an
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hash_mismatch_falls_back_to_the_full_check() -> anyhow::Result<()> {
+    let fixture = fixture().await?;
+    let folder = fixture.content.path();
+    let file = folder.join("0.data");
+    let mut data = std::fs::read(&file)?;
+    data[0] ^= 1;
+    std::fs::write(&file, data)?;
+
+    assert_eq!(
+        checked_bytes(&fixture, folder, Some(claiming(1, false))).await?,
+        (PIECES - 1) as u64 * PIECE,
+        "the full check finds every piece except the changed piece"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_malformed_bitfield_falls_back_to_the_full_check() -> anyhow::Result<()> {
     let fixture = fixture().await?;
     let folder = fixture.content.path();
