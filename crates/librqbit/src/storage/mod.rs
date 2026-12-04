@@ -34,6 +34,7 @@ use std::{
     any::{Any, TypeId},
     io::IoSlice,
     path::Path,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use librqbit_core::lengths::ValidPieceIndex;
@@ -172,19 +173,43 @@ pub trait TorrentStorage: Send + Sync {
     /// This is used to make the underlying object useless when e.g. pausing the torrent.
     fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>>;
 
-    /// Callback called every time a piece has completed and has been validated.
-    /// Default implementation does nothing, but can be override in trait implementations.
+    /// Stop accepting writes and drain outstanding writes before pausing.
+    /// Called without the torrent's state locks. Storage that can revoke
+    /// outstanding writes during take need not wait here.
+    fn quiesce_writes(&self) {}
+
+    /// Called after hash verification and before the engine publishes the
+    /// piece as present. Pause waits for this callback and publication to
+    /// finish. An error requeues the piece. Do not call back into the torrent.
     fn on_piece_completed(&self, _piece_index: ValidPieceIndex) -> anyhow::Result<()> {
         Ok(())
     }
 
-    /// Callback called from [`ManagedTorrent::invalidate_pieces`](crate::ManagedTorrent::invalidate_pieces)
-    /// for each completed piece, before the torrent marks it missing. The storage may drop the
-    /// piece's data here: the torrent's state lock is held, so a reader that finds the data
-    /// gone sees the piece as missing once it checks again. Returning an error keeps the
-    /// piece completed. Default implementation does nothing.
+    /// Default storage hook for invalidating a completed piece. The default
+    /// implementation of [`Self::on_piece_invalidated_if`] calls this after
+    /// checking the writer flag. This implementation leaves storage unchanged.
     fn on_piece_invalidated(&self, _piece_index: ValidPieceIndex) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    /// Called under the torrent's state lock before marking a completed piece
+    /// missing. Storage may drop its data here. Returning an error keeps the
+    /// piece completed.
+    ///
+    /// `None` requests ordinary eviction without a writer check. `Some` carries
+    /// the initiating writer's flag, which can belong to another torrent.
+    /// Storage that supports revocable writes must check it under the same lock
+    /// that protects revocation and data removal. By default, this hook checks
+    /// the flag and delegates to [`Self::on_piece_invalidated`].
+    fn on_piece_invalidated_if(
+        &self,
+        piece: ValidPieceIndex,
+        writes_enabled: Option<&AtomicBool>,
+    ) -> anyhow::Result<()> {
+        if writes_enabled.is_some_and(|enabled| !enabled.load(Ordering::Acquire)) {
+            anyhow::bail!("the writer was revoked");
+        }
+        self.on_piece_invalidated(piece)
     }
 
     /// Called under the torrent's state lock before the torrent requests a piece from a peer.
@@ -196,9 +221,10 @@ pub trait TorrentStorage: Send + Sync {
     }
 
     /// Called under the torrent's state lock when a piece requested after
-    /// [`reserve_piece`](Self::reserve_piece) goes back to the queue without passing its hash
-    /// check: its peer died, its hash check failed, or the torrent paused. The storage may drop
-    /// the piece's partial data and its reservation. Default implementation does nothing.
+    /// [`reserve_piece`](Self::reserve_piece) goes back to the queue before the
+    /// engine publishes completion. This covers peer death, a failed hash check
+    /// or storage completion, and pause. Storage may drop the piece's partial
+    /// data and reservation. The default implementation leaves them alone.
     fn release_piece(&self, _piece_index: ValidPieceIndex) {}
 }
 
@@ -244,12 +270,24 @@ impl<U: TorrentStorage + ?Sized> TorrentStorage for Box<U> {
         (**self).init(shared, metadata)
     }
 
+    fn quiesce_writes(&self) {
+        (**self).quiesce_writes();
+    }
+
     fn on_piece_completed(&self, piece_id: ValidPieceIndex) -> anyhow::Result<()> {
         (**self).on_piece_completed(piece_id)
     }
 
     fn on_piece_invalidated(&self, piece_id: ValidPieceIndex) -> anyhow::Result<()> {
         (**self).on_piece_invalidated(piece_id)
+    }
+
+    fn on_piece_invalidated_if(
+        &self,
+        piece: ValidPieceIndex,
+        writes_enabled: Option<&AtomicBool>,
+    ) -> anyhow::Result<()> {
+        (**self).on_piece_invalidated_if(piece, writes_enabled)
     }
 
     fn reserve_piece(&self, piece_id: ValidPieceIndex) -> bool {

@@ -1565,16 +1565,12 @@ impl Session {
         let metadata = removed.metadata.load_full().expect("TODO");
 
         let storage = removed
-            .with_state_mut(|s| match s.take() {
+            .with_quiesced_state_mut(|s| match s.take() {
                 ManagedTorrentState::Initializing(p) => p.files.take().ok(),
                 ManagedTorrentState::Paused(p) => Some(p.files),
                 ManagedTorrentState::Live(l) => l
                     .pause()
-                    // inspect_err not available in 1.75
-                    .map_err(|e| {
-                        warn!(?id, "error pausing torrent: {e:#}");
-                        e
-                    })
+                    .inspect_err(|e| warn!(?id, "error pausing torrent: {e:#}"))
                     .ok()
                     .map(|p| p.files),
                 _ => None,

@@ -1,3 +1,5 @@
+use std::sync::atomic::AtomicBool;
+
 use std::{collections::HashSet, sync::Arc};
 
 use librqbit_core::lengths::ValidPieceIndex;
@@ -29,19 +31,21 @@ impl TorrentStatePaused {
         self.chunk_tracker.get_hns()
     }
 
-    // The caller holds the torrent's lock exclusively, so no reader is between its
-    // completion check and its read.
-    pub(crate) fn invalidate_pieces(&mut self, pieces: &[ValidPieceIndex]) -> usize {
+    // The caller holds the torrent's lock and advances its invalidation
+    // counter before storage loses any data. A reader that checked the piece
+    // before invalidation observes the counter change and retries.
+    pub(crate) fn invalidate_pieces(
+        &mut self,
+        pieces: &[ValidPieceIndex],
+        writes_enabled: Option<&AtomicBool>,
+    ) -> usize {
         let mut invalidated = 0;
         for &id in pieces {
             if !self.chunk_tracker.is_piece_have(id) {
                 continue;
             }
-            if let Err(e) = self.files.on_piece_invalidated(id) {
-                debug!(
-                    ?id,
-                    "file storage kept the piece in on_piece_invalidated(): {e:#}"
-                );
+            if let Err(e) = self.files.on_piece_invalidated_if(id, writes_enabled) {
+                debug!(?id, "storage declined piece invalidation: {e:#}");
                 continue;
             }
             self.chunk_tracker

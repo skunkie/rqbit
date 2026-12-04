@@ -10,6 +10,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Weak;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -261,8 +262,11 @@ impl ManagedTorrent {
         f(&self.locked.read().state)
     }
 
-    pub(crate) fn with_state_mut<R>(&self, f: impl FnOnce(&mut ManagedTorrentState) -> R) -> R {
-        f(&mut self.locked.write().state)
+    pub(crate) fn with_quiesced_state_mut<R>(
+        &self,
+        f: impl FnOnce(&mut ManagedTorrentState) -> R,
+    ) -> R {
+        f(&mut self.lock_quiesced_state().state)
     }
 
     pub(crate) fn with_chunk_tracker<R>(
@@ -325,39 +329,43 @@ impl ManagedTorrent {
         self.live()
     }
 
-    fn stop_with_error(&self, error: anyhow::Error) {
+    // Wait for storage without keeping state snapshots and stream lookups
+    // behind a potentially slow disk operation.
+    fn lock_quiesced_state(&self) -> parking_lot::RwLockWriteGuard<'_, ManagedTorrentLocked> {
+        loop {
+            let live = self.live();
+            if let Some(live) = live.as_ref() {
+                self.shared
+                    .spawner
+                    .block_in_place(|| live.quiesce_storage());
+            }
+            let g = self.locked.write();
+            if let ManagedTorrentState::Live(current) = &g.state
+                && !live.as_ref().is_some_and(|live| Arc::ptr_eq(live, current))
+            {
+                continue;
+            }
+            return g;
+        }
+    }
+
+    fn stop_with_error(&self, live: &Arc<TorrentStateLive>, error: anyhow::Error) {
+        self.shared
+            .spawner
+            .block_in_place(|| live.quiesce_storage());
         let mut g = self.locked.write();
-
-        match g.state.take() {
-            ManagedTorrentState::Live(live) => {
-                if let Err(err) = live.pause() {
-                    warn!(
-                        id = self.shared.id,
-                        info_hash = ?self.shared.info_hash,
-                        "error pausing live torrent during fatal error handling: {err:#}",
-                    );
-                }
-            }
-            ManagedTorrentState::Error(e) => {
-                warn!(
-                    id = self.shared.id,
-                    info_hash = ?self.shared.info_hash,
-                    "bug: torrent already was in error state when trying to stop it. Previous error was: {e:#}",
-                );
-            }
-            ManagedTorrentState::None => {
-                warn!(
-                    id = self.shared.id,
-                    info_hash = ?self.shared.info_hash,
-                    "bug: torrent encountered in None state during fatal error handling"
-                )
-            }
-            _ => {}
-        };
-
+        if !matches!(&g.state, ManagedTorrentState::Live(current) if Arc::ptr_eq(live, current)) {
+            return;
+        }
+        if let Err(err) = live.pause() {
+            warn!(
+                id = self.shared.id,
+                info_hash = ?self.shared.info_hash,
+                "error pausing live torrent during fatal error handling: {err:#}",
+            );
+        }
+        g.state = ManagedTorrentState::Error(error);
         self.state_change_notify.notify_waiters();
-
-        g.state = ManagedTorrentState::Error(error)
     }
 
     /// peer_rx: the peer stream. If start_paused=false, must be set.
@@ -450,7 +458,7 @@ impl ManagedTorrent {
                     g.state = ManagedTorrentState::Live(live.clone());
                     t.state_change_notify.notify_waiters();
 
-                    spawn_fatal_errors_receiver(t, rx, token);
+                    spawn_fatal_errors_receiver(t, &live, rx, token);
                     if let Some(peer_rx) = peer_rx {
                         spawn_peer_adder(&live, peer_rx);
                     }
@@ -523,25 +531,40 @@ impl ManagedTorrent {
     /// they are downloaded again when needed. Works whether the torrent is live or paused.
     ///
     /// For each piece the torrent has, the storage is told through
-    /// [`TorrentStorage::on_piece_invalidated`](crate::storage::TorrentStorage::on_piece_invalidated)
-    /// and may drop the data then; a piece the storage refuses to drop stays completed.
+    /// [`TorrentStorage::on_piece_invalidated_if`](crate::storage::TorrentStorage::on_piece_invalidated_if)
+    /// with no writer check. Storage may drop the piece then. If it refuses,
+    /// the piece stays completed.
     /// Pieces the torrent doesn't have are skipped. Returns the number of pieces marked missing.
     ///
     /// Peers already told about these pieces are not told otherwise, and requests for them are
     /// refused, so this suits torrents that don't upload.
     pub fn invalidate_pieces(&self, pieces: &[ValidPieceIndex]) -> anyhow::Result<usize> {
+        self.invalidate_pieces_if(pieces, None)
+    }
+
+    /// Like [`Self::invalidate_pieces`], with an optional check on the
+    /// initiating writer. `None` performs ordinary eviction. `Some` can refer
+    /// to a writer from another torrent. Storage checks that its writes are
+    /// still enabled before removing the data.
+    pub fn invalidate_pieces_if(
+        &self,
+        pieces: &[ValidPieceIndex],
+        writes_enabled: Option<&AtomicBool>,
+    ) -> anyhow::Result<usize> {
         let mut g = self.locked.write();
         self.invalidations.fetch_add(1, Ordering::Release);
         match &mut g.state {
-            ManagedTorrentState::Live(live) => live.invalidate_pieces(pieces),
-            ManagedTorrentState::Paused(paused) => Ok(paused.invalidate_pieces(pieces)),
+            ManagedTorrentState::Live(live) => live.invalidate_pieces(pieces, writes_enabled),
+            ManagedTorrentState::Paused(paused) => {
+                Ok(paused.invalidate_pieces(pieces, writes_enabled))
+            }
             s => bail!("can't invalidate pieces of a torrent in {} state", s.name()),
         }
     }
 
     /// Pause the torrent if it's live.
     pub(crate) fn pause(&self) -> anyhow::Result<()> {
-        let mut g = self.locked.write();
+        let mut g = self.lock_quiesced_state();
         match &g.state {
             ManagedTorrentState::Live(live) => {
                 let paused = live.pause()?;
@@ -718,6 +741,7 @@ pub type ManagedTorrentHandle = Arc<ManagedTorrent>;
 
 fn spawn_fatal_errors_receiver(
     state: &Arc<ManagedTorrent>,
+    live: &Arc<TorrentStateLive>,
     rx: tokio::sync::oneshot::Receiver<anyhow::Error>,
     token: CancellationToken,
 ) {
@@ -725,6 +749,7 @@ fn spawn_fatal_errors_receiver(
     let id = state.shared.id;
     let info_hash = state.shared.info_hash;
     let state = Arc::downgrade(state);
+    let live = Arc::downgrade(live);
     spawn_with_cancel::<&'static str>(
         debug_span!(parent: span, "fatal_errors_receiver"),
         "fatal_errors_receiver",
@@ -734,8 +759,8 @@ fn spawn_fatal_errors_receiver(
                 Ok(e) => e,
                 Err(_) => return Ok(()),
             };
-            if let Some(state) = state.upgrade() {
-                state.stop_with_error(e);
+            if let (Some(state), Some(live)) = (state.upgrade(), live.upgrade()) {
+                state.stop_with_error(&live, e);
             } else {
                 warn!(
                     ?id,

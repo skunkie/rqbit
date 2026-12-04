@@ -242,3 +242,240 @@ async fn an_idle_peer_can_finish_a_shared_piece_after_have() -> anyhow::Result<(
     client.stop().await;
     result.context("the peer exchange timed out")?
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompletionCheckpoint {
+    HashRead,
+    Publish,
+    FailPublish,
+}
+
+struct CompletionGate {
+    checkpoint: CompletionCheckpoint,
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+#[derive(Clone)]
+struct CheckpointStorageFactory(Arc<parking_lot::Mutex<Option<CompletionGate>>>);
+
+struct CheckpointStorage {
+    files: Box<dyn crate::storage::TorrentStorage>,
+    factory: CheckpointStorageFactory,
+}
+
+impl CheckpointStorage {
+    fn checkpoint(&self, accepts: impl FnOnce(CompletionCheckpoint) -> bool) -> anyhow::Result<()> {
+        let gate = {
+            let mut armed = self.factory.0.lock();
+            if armed.as_ref().is_some_and(|gate| accepts(gate.checkpoint)) {
+                armed.take()
+            } else {
+                None
+            }
+        };
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            gate.release.recv_timeout(Duration::from_secs(5))?;
+            anyhow::ensure!(
+                gate.checkpoint != CompletionCheckpoint::FailPublish,
+                "injected piece publication failure"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl crate::storage::StorageFactory for CheckpointStorageFactory {
+    type Storage = CheckpointStorage;
+
+    fn create(
+        &self,
+        shared: &crate::ManagedTorrentShared,
+        metadata: &crate::TorrentMetadata,
+    ) -> anyhow::Result<Self::Storage> {
+        use crate::storage::filesystem::FilesystemStorageFactory;
+        Ok(CheckpointStorage {
+            files: Box::new(FilesystemStorageFactory::default().create(shared, metadata)?),
+            factory: self.clone(),
+        })
+    }
+
+    fn clone_box(&self) -> crate::storage::BoxStorageFactory {
+        use crate::storage::StorageFactoryExt;
+        self.clone().boxed()
+    }
+}
+
+impl crate::storage::TorrentStorage for CheckpointStorage {
+    fn init(
+        &mut self,
+        shared: &crate::ManagedTorrentShared,
+        metadata: &crate::TorrentMetadata,
+    ) -> anyhow::Result<()> {
+        self.files.init(shared, metadata)
+    }
+
+    fn pread_exact(&self, file: usize, offset: u64, bytes: &mut [u8]) -> anyhow::Result<()> {
+        self.checkpoint(|point| point == CompletionCheckpoint::HashRead)?;
+        self.files.pread_exact(file, offset, bytes)
+    }
+
+    fn pwrite_all(&self, file: usize, offset: u64, bytes: &[u8]) -> anyhow::Result<()> {
+        self.files.pwrite_all(file, offset, bytes)
+    }
+
+    fn ensure_file_length(&self, file: usize, length: u64) -> anyhow::Result<()> {
+        self.files.ensure_file_length(file, length)
+    }
+
+    fn remove_file(&self, file: usize, path: &std::path::Path) -> anyhow::Result<()> {
+        self.files.remove_file(file, path)
+    }
+
+    fn remove_directory_if_empty(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        self.files.remove_directory_if_empty(path)
+    }
+
+    fn take(&self) -> anyhow::Result<Box<dyn crate::storage::TorrentStorage>> {
+        Ok(Box::new(Self {
+            files: self.files.take()?,
+            factory: self.factory.clone(),
+        }))
+    }
+
+    fn on_piece_completed(&self, _piece: ValidPieceIndex) -> anyhow::Result<()> {
+        self.checkpoint(|point| point != CompletionCheckpoint::HashRead)
+    }
+}
+
+async fn pause_at_piece_completion(checkpoint: CompletionCheckpoint) -> anyhow::Result<()> {
+    use crate::storage::StorageFactoryExt;
+
+    let source = tempfile::tempdir()?;
+    let path = source.path().join("completion.bin");
+    tokio::fs::write(&path, vec![0; BLOCK_BYTES as usize]).await?;
+    let bytes = create_torrent(
+        &path,
+        CreateTorrentOptions {
+            piece_length: Some(BLOCK_BYTES),
+            ..Default::default()
+        },
+        &BlockingSpawner::new(1),
+    )
+    .await?
+    .as_bytes()?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let destination = tempfile::tempdir()?;
+    let client = start_client(&destination).await?;
+    let storage = CheckpointStorageFactory(Default::default());
+
+    let exchange = async {
+        let torrent = client
+            .add_torrent(
+                AddTorrent::from_bytes(bytes),
+                Some(AddTorrentOptions {
+                    initial_peers: Some(vec![listener.local_addr()?]),
+                    storage_factory: Some(storage.clone().boxed()),
+                    ..Default::default()
+                }),
+            )
+            .await?
+            .into_handle()
+            .context("the test torrent exists")?;
+        torrent.wait_until_initialized().await?;
+        let mut peer = accept_peer(&listener, 0x80, b'1').await?;
+        let request = read_request(&mut peer).await?;
+        let (entered, at_checkpoint) = tokio::sync::oneshot::channel();
+        let (release, wait_for_release) = std::sync::mpsc::channel();
+        *storage.0.lock() = Some(CompletionGate {
+            checkpoint,
+            entered,
+            release: wait_for_release,
+        });
+        send_block(&mut peer, &request).await?;
+        timeout(Duration::from_secs(3), at_checkpoint).await??;
+        if checkpoint == CompletionCheckpoint::HashRead {
+            // The hash is still waiting outside the publication guard.
+            client.pause(&torrent).await?;
+            assert_eq!(torrent.have_pieces()?, [0]);
+            release.send(())?;
+        } else {
+            let snapshot = torrent.clone();
+            let reading = tokio::task::spawn_blocking(move || snapshot.have_pieces());
+            let have = timeout(Duration::from_secs(2), reading)
+                .await
+                .context("a storage callback must leave the torrent state lock free")???;
+            assert_eq!(have, [0], "the piece is absent until storage publishes it");
+            if checkpoint == CompletionCheckpoint::FailPublish {
+                release.send(())?;
+                timeout(Duration::from_secs(3), peer.read_to_end(&mut Vec::new())).await??;
+                assert_eq!(torrent.have_pieces()?, [0]);
+                assert_eq!(torrent.received_piece_bytes(&[0])?, [0]);
+                let retry = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+                torrent
+                    .live()
+                    .context("the torrent remains live after a rejected publication")?
+                    .add_peer_if_not_seen(retry.local_addr()?)?;
+                let mut peer = accept_peer(&retry, 0x80, b'2').await?;
+                assert_eq!(read_request(&mut peer).await?, request);
+                send_block(&mut peer, &request).await?;
+                torrent.wait_until_completed().await?;
+                assert_eq!(torrent.have_pieces()?, [0x80]);
+                return Ok(());
+            }
+            let live = torrent.live().context("the torrent is live before pause")?;
+            let paused = torrent.clone();
+            let pause = tokio::task::spawn_blocking(move || paused.pause());
+            timeout(Duration::from_secs(3), live.wait_for_cancellation()).await?;
+            let snapshot = torrent.clone();
+            let reading = tokio::task::spawn_blocking(move || snapshot.have_pieces());
+            let have = timeout(Duration::from_secs(2), reading)
+                .await
+                .context("pause must leave state lookups free while storage drains")???;
+            assert_eq!(have, [0]);
+            release.send(())?;
+            timeout(Duration::from_secs(3), pause).await???;
+        }
+        drop(peer);
+        let expected_have = if checkpoint == CompletionCheckpoint::Publish {
+            0x80
+        } else {
+            0
+        };
+        assert_eq!(torrent.have_pieces()?, [expected_have]);
+        client.unpause(&torrent).await?;
+        if expected_have == 0 {
+            // Pause interrupted hashing. Resume must request the block again.
+            torrent
+                .live()
+                .context("the torrent is live after resume")?
+                .add_peer_if_not_seen(listener.local_addr()?)?;
+            let mut resumed_peer = accept_peer(&listener, 0x80, b'2').await?;
+            let new_request = read_request(&mut resumed_peer).await?;
+            assert_eq!(new_request, request);
+            send_block(&mut resumed_peer, &new_request).await?;
+            torrent.wait_until_completed().await?;
+        }
+        assert_eq!(torrent.have_pieces()?, [0x80]);
+        Ok::<_, anyhow::Error>(())
+    };
+    let result = timeout(Duration::from_secs(12), exchange).await;
+    client.stop().await;
+    result.context("the controlled piece completion exchange timed out")?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pause_before_publication_requeues_the_piece() -> anyhow::Result<()> {
+    pause_at_piece_completion(CompletionCheckpoint::HashRead).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn publication_before_pause_preserves_the_piece() -> anyhow::Result<()> {
+    pause_at_piece_completion(CompletionCheckpoint::Publish).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rejected_publication_leaves_the_piece_available_for_retry() -> anyhow::Result<()> {
+    pause_at_piece_completion(CompletionCheckpoint::FailPublish).await
+}

@@ -272,21 +272,18 @@ where
 
 /// Coordinates piece download state.
 ///
-/// Wraps a [`ChunkTracker`] with tracking of which pieces are currently being downloaded
-/// (in-flight) and by which peer. This ensures that:
-///
-/// - A piece is only assigned to one peer at a time (unless stolen)
-/// - Pieces are properly requeued when a peer dies
-/// - State transitions maintain invariants
+/// Wraps a [`ChunkTracker`] and tracks the peers downloading each piece. A piece
+/// has one owner and can have other participants when it is shared. The
+/// tracker keeps pieces whose data has arrived in `checking` until
+/// verification and storage completion settle.
 pub struct PieceTracker {
     chunks: ChunkTracker,
     inflight: HashMap<ValidPieceIndex, InflightPiece>,
     /// Pieces that failed their hash check while shared: fetched from one
     /// peer until verified, so a corrupt peer can be told apart.
     unshareable: HashSet<ValidPieceIndex>,
-    /// Pieces whose chunks all arrived and whose hash is being checked: no
-    /// longer in flight and not yet had, so nothing may acquire them until
-    /// the check decides.
+    /// Pieces with all chunks received that are awaiting hash verification
+    /// or storage completion.
     checking: HashSet<ValidPieceIndex>,
 }
 
@@ -308,13 +305,9 @@ impl PieceTracker {
         &self.chunks
     }
 
-    /// Consume the PieceTracker, requeuing any in-flight pieces.
-    ///
-    /// This is used when pausing a torrent - any pieces that were being downloaded
-    /// need to be put back in the queue so they can be re-downloaded on resume.
+    /// Return the chunk tracker for resume, requeuing pieces that are still
+    /// downloading or awaiting verification or storage completion.
     pub fn into_chunks(mut self) -> ChunkTracker {
-        // Requeue all in-flight pieces so they'll be re-downloaded on resume,
-        // and the pieces whose check the pause interrupted.
         for piece in self.inflight.into_keys().chain(self.checking) {
             self.chunks.mark_piece_broken_if_not_have(piece);
         }
@@ -616,11 +609,9 @@ impl PieceTracker {
 
     // === PIECE COMPLETION ===
 
-    /// Remove piece from inflight tracking (e.g., after all chunks received).
-    ///
-    /// Returns download duration if piece was in-flight.
-    /// Note: Does NOT mark the piece as downloaded - caller should do hash check
-    /// and then call `mark_piece_hash_ok` or `mark_piece_hash_failed`.
+    /// Move an in-flight piece into checking and return its [`InflightPiece`],
+    /// including its start time. The caller publishes completion after the
+    /// hash check and storage callback succeed, or requeues the piece on failure.
     pub fn take_inflight(&mut self, piece: ValidPieceIndex) -> Option<InflightPiece> {
         let taken = self.inflight.remove(&piece);
         if taken.is_some() {
@@ -631,7 +622,7 @@ impl PieceTracker {
         taken
     }
 
-    /// Mark piece as downloaded after successful hash verification.
+    /// Mark a piece as downloaded after verification and storage completion succeed.
     pub fn mark_piece_hash_ok(&mut self, piece: ValidPieceIndex) {
         self.checking.remove(&piece);
         self.unshareable.remove(&piece);
@@ -644,7 +635,7 @@ impl PieceTracker {
         self.chunks.mark_piece_missing(piece, file_infos)
     }
 
-    /// Mark piece as failed after hash verification failure - requeues the piece.
+    /// Requeue a missing piece after a failed hash check or storage completion.
     pub fn mark_piece_hash_failed(&mut self, piece: ValidPieceIndex) {
         self.checking.remove(&piece);
         self.chunks.mark_piece_broken_if_not_have(piece);
@@ -688,9 +679,9 @@ impl PieceTracker {
         self.inflight.get(&piece)
     }
 
-    /// The pieces currently in-flight.
-    pub fn inflight_pieces(&self) -> impl Iterator<Item = ValidPieceIndex> + '_ {
-        self.inflight.keys().copied()
+    /// Pieces still downloading or awaiting verification or storage completion.
+    pub fn incomplete_pieces(&self) -> impl Iterator<Item = ValidPieceIndex> + '_ {
+        self.inflight.keys().chain(&self.checking).copied()
     }
 
     pub(crate) fn needs_blocks(&self, piece: ValidPieceIndex) -> bool {
@@ -1728,63 +1719,45 @@ mod tests {
     }
 
     #[test]
-    fn test_into_chunks_requeues_inflight() {
+    fn test_into_chunks_requeues_inflight_and_checking() {
         let chunks = make_test_chunk_tracker(5);
         let mut tracker = PieceTracker::new(chunks);
-
         let file_infos = make_test_file_infos(5);
         let file_priorities = make_default_file_priorities(&file_infos);
 
-        // Reserve pieces 0 and 1
-        tracker.acquire_piece(AcquireRequest {
-            peer: peer(1),
-            peer_avg_time: None,
-            priority_pieces: std::iter::empty(),
-            file_priorities: &file_priorities,
-            file_infos: &file_infos,
-            peer_has_piece: |_| true,
-            can_steal: |_| true,
-            can_reserve: |_| true,
-            queued_pieces: true,
-            shared_pieces: &[],
-        });
-        tracker.acquire_piece(AcquireRequest {
-            peer: peer(1),
-            peer_avg_time: None,
-            priority_pieces: std::iter::empty(),
-            file_priorities: &file_priorities,
-            file_infos: &file_infos,
-            peer_has_piece: |_| true,
-            can_steal: |_| true,
-            can_reserve: |_| true,
-            queued_pieces: true,
-            shared_pieces: &[],
-        });
+        let acquire = |tracker: &mut PieceTracker, peer_id, requested: Option<ValidPieceIndex>| {
+            tracker.acquire_piece(AcquireRequest {
+                peer: peer(peer_id),
+                peer_avg_time: None,
+                priority_pieces: requested.into_iter(),
+                file_priorities: &file_priorities,
+                file_infos: &file_infos,
+                peer_has_piece: |piece| requested.is_none_or(|requested| piece == requested),
+                can_steal: |_| true,
+                can_reserve: |_| true,
+                queued_pieces: true,
+                shared_pieces: &[],
+            })
+        };
+        let AcquireResult::Reserved(checking) = acquire(&mut tracker, 1, None) else {
+            panic!("expected the first reservation");
+        };
+        let AcquireResult::Reserved(inflight) = acquire(&mut tracker, 1, None) else {
+            panic!("expected the second reservation");
+        };
+        assert!(tracker.take_inflight(checking).is_some());
+        assert_eq!(tracker.inflight_count(), 1);
+        assert_eq!(
+            tracker.incomplete_pieces().collect::<HashSet<_>>(),
+            HashSet::from([checking, inflight])
+        );
 
-        assert_eq!(tracker.inflight_count(), 2);
-
-        // Convert back to chunks (simulates pause)
-        let chunks = tracker.into_chunks();
-
-        // Create a new tracker and verify pieces are back in queue
-        let mut new_tracker = PieceTracker::new(chunks);
-        let result = new_tracker.acquire_piece(AcquireRequest {
-            peer: peer(2),
-            peer_avg_time: None,
-            priority_pieces: std::iter::empty(),
-            file_priorities: &file_priorities,
-            file_infos: &file_infos,
-            peer_has_piece: |_| true,
-            can_steal: |_| true,
-            can_reserve: |_| true,
-            queued_pieces: true,
-            shared_pieces: &[],
-        });
-
-        // Should get piece 0 again (was requeued)
-        match result {
-            AcquireResult::Reserved(p) => assert_eq!(p.get(), 0),
-            _ => panic!("Expected to reserve piece 0 after into_chunks"),
+        let mut resumed = PieceTracker::new(tracker.into_chunks());
+        for expected in [checking, inflight] {
+            match acquire(&mut resumed, 2, Some(expected)) {
+                AcquireResult::Reserved(piece) => assert_eq!(piece, expected),
+                _ => panic!("expected to reserve piece {expected:?} again after pause"),
+            }
         }
     }
 
