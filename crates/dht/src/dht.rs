@@ -1,5 +1,6 @@
 use std::{
     cmp::Reverse,
+    io,
     net::{Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     str::FromStr,
     sync::{
@@ -34,7 +35,7 @@ use librqbit_core::{
     peer_id::generate_azereus_style,
     spawn_utils::{spawn, spawn_with_cancel},
 };
-use librqbit_dualstack_sockets::{BindDevice, UdpSocket};
+use librqbit_dualstack_sockets::{BindDevice, BindOpts, UdpSocket};
 use parking_lot::RwLock;
 
 use serde::Serialize;
@@ -970,7 +971,6 @@ impl core::fmt::Debug for ResponseOrError {
 }
 
 struct DhtWorker {
-    socket: UdpSocket,
     dht: Arc<DhtState>,
 }
 
@@ -988,6 +988,11 @@ fn is_datagram_error(e: &std::io::Error) -> bool {
             e.raw_os_error(),
             Some(WSAEMSGSIZE | WSAENETRESET | WSAECONNRESET)
         )
+}
+
+fn should_rebind(error: &io::Error) -> bool {
+    // Darwin can return EADDRNOTAVAIL on an already-bound UDP socket.
+    cfg!(any(target_os = "macos", test)) && error.kind() == io::ErrorKind::AddrNotAvailable
 }
 
 impl DhtWorker {
@@ -1166,11 +1171,80 @@ impl DhtWorker {
         }
     }
 
+    const REBIND_INITIAL_DELAY: Duration = Duration::from_millis(250);
+
+    // Replace only the socket. The running searches and routing tables refer to the same
+    // DhtState and must survive a network change.
     async fn framer(
         &self,
-        socket: &UdpSocket,
+        mut socket: UdpSocket,
+        bind_opts: BindOpts<'_>,
         mut input_rx: UnboundedReceiver<WorkerSendRequest>,
         output_tx: Sender<(Message<ByteBufOwned>, SocketAddr)>,
+        #[cfg(test)] mut receive_errors: Option<tokio::sync::mpsc::UnboundedReceiver<io::Error>>,
+    ) -> crate::Result<()> {
+        const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+        let mut retry_delay = Self::REBIND_INITIAL_DELAY;
+        loop {
+            let result = self
+                .frame_on_socket(
+                    &socket,
+                    &mut input_rx,
+                    &output_tx,
+                    &mut retry_delay,
+                    #[cfg(test)]
+                    &mut receive_errors,
+                )
+                .await;
+            match result {
+                Err(Error::Recv(error)) if should_rebind(&error) => {
+                    warn!(%error, "DHT UDP receive failed; rebinding the socket");
+                }
+                result => return result,
+            }
+            drop(socket);
+
+            let rebind = async {
+                loop {
+                    tokio::time::sleep(retry_delay).await;
+                    retry_delay = (retry_delay * 2).min(MAX_RETRY_DELAY);
+                    match UdpSocket::bind_udp(self.dht.listen_addr, bind_opts) {
+                        Ok(socket) => break socket,
+                        Err(error) => {
+                            debug!(%error, ?retry_delay, "could not rebind DHT UDP socket")
+                        }
+                    }
+                }
+            };
+            // Keep consuming requests while unbound so the send queue does not grow
+            // throughout an outage.
+            let reject_sends = async {
+                while let Some(request) = input_rx.recv().await {
+                    if let Some(tid) = request.our_tid {
+                        self.on_send_error(
+                            tid,
+                            request.addr,
+                            Error::Send(io::ErrorKind::AddrNotAvailable.into()),
+                        );
+                    }
+                }
+                Err(Error::DhtDead)
+            };
+            socket = tokio::select! {
+                socket = rebind => socket,
+                result = reject_sends => return result,
+            };
+            info!(addr = %self.dht.listen_addr, "DHT UDP socket rebound");
+        }
+    }
+
+    async fn frame_on_socket(
+        &self,
+        socket: &UdpSocket,
+        input_rx: &mut UnboundedReceiver<WorkerSendRequest>,
+        output_tx: &Sender<(Message<ByteBufOwned>, SocketAddr)>,
+        retry_delay: &mut Duration,
+        #[cfg(test)] receive_errors: &mut Option<tokio::sync::mpsc::UnboundedReceiver<io::Error>>,
     ) -> crate::Result<()> {
         let writer = async {
             let mut buf = Vec::new();
@@ -1204,8 +1278,22 @@ impl DhtWorker {
         let reader = async {
             let mut buf = vec![0u8; 16384];
             loop {
-                let (size, addr) = match socket.recv_from(&mut buf).await {
-                    Ok(r) => r,
+                let received = socket.recv_from(&mut buf);
+                #[cfg(test)]
+                let received = async {
+                    match receive_errors {
+                        Some(errors) => tokio::select! {
+                            Some(error) = errors.recv() => Err(error),
+                            result = received => result,
+                        },
+                        None => received.await,
+                    }
+                };
+                let (size, addr) = match received.await {
+                    Ok(datagram) => {
+                        *retry_delay = Self::REBIND_INITIAL_DELAY;
+                        datagram
+                    }
                     Err(e) if is_datagram_error(&e) => {
                         debug!("ignoring UDP receive error: {e:#}");
                         continue;
@@ -1230,12 +1318,22 @@ impl DhtWorker {
 
     async fn start(
         self,
+        socket: UdpSocket,
+        bind_opts: BindOpts<'_>,
         in_rx: UnboundedReceiver<WorkerSendRequest>,
         bootstrap_addrs: &[String],
+        #[cfg(test)] receive_errors: Option<tokio::sync::mpsc::UnboundedReceiver<io::Error>>,
     ) -> crate::Result<()> {
         let (out_tx, mut out_rx) = channel(1);
         let framer = self
-            .framer(&self.socket, in_rx, out_tx)
+            .framer(
+                socket,
+                bind_opts,
+                in_rx,
+                out_tx,
+                #[cfg(test)]
+                receive_errors,
+            )
             .instrument(debug_span!("dht_framer"));
 
         let bootstrap = self.bootstrap(bootstrap_addrs);
@@ -1327,15 +1425,13 @@ impl DhtState {
             let addr = config
                 .listen_addr
                 .unwrap_or((Ipv6Addr::UNSPECIFIED, 0).into());
-            let socket = UdpSocket::bind_udp(
-                addr,
-                librqbit_dualstack_sockets::BindOpts {
-                    request_dualstack: true,
-                    reuseport: false,
-                    device: config.bind_device,
-                },
-            )
-            .map_err(|e| Error::Bind(Box::new(e)))?;
+            let bind_opts = BindOpts {
+                device: config.bind_device,
+                ..Default::default()
+            };
+            let socket =
+                UdpSocket::bind_udp(addr, bind_opts).map_err(|e| Error::Bind(Box::new(e)))?;
+            let bind_device = config.bind_device.cloned();
 
             let listen_addr = socket.bind_addr();
             info!("DHT listening on {:?}", listen_addr);
@@ -1368,8 +1464,21 @@ impl DhtState {
                 {
                     let state = state.clone();
                     async move {
-                        let worker = DhtWorker { socket, dht: state };
-                        worker.start(in_rx, &bootstrap_addrs).await
+                        let worker = DhtWorker { dht: state };
+                        let bind_opts = BindOpts {
+                            device: bind_device.as_ref(),
+                            ..Default::default()
+                        };
+                        worker
+                            .start(
+                                socket,
+                                bind_opts,
+                                in_rx,
+                                &bootstrap_addrs,
+                                #[cfg(test)]
+                                None,
+                            )
+                            .await
                     }
                 },
             );
@@ -1489,6 +1598,149 @@ mod tests {
             .await
             .expect("the stream ends once the DHT stops");
         assert_eq!(next, None);
+    }
+
+    #[tokio::test]
+    async fn test_active_dht_search_continues_after_socket_rebind() {
+        use futures::StreamExt;
+        use librqbit_core::{compact_ip::Compact, spawn_utils::tracked};
+        use tokio::sync::mpsc::unbounded_channel;
+        use tokio_util::{sync::CancellationToken, task::TaskTracker};
+
+        use super::{BindOpts, DhtWorker, io};
+        use crate::{
+            Id20, bprotocol::Response, peer_store::PeerStore, routing_table::RoutingTable,
+        };
+
+        let bind_opts = BindOpts::default();
+        let socket =
+            super::UdpSocket::bind_udp((Ipv4Addr::LOCALHOST, 0).into(), bind_opts).unwrap();
+        let listen_addr = socket.bind_addr();
+        let remote = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let remote_addr = remote.local_addr().unwrap();
+        let local_id = Id20::new([1; 20]);
+        let remote_id = Id20::new([2; 20]);
+        let mut routing = RoutingTable::new(local_id, None);
+        routing.add_node(remote_id, remote_addr);
+        let (send_tx, send_rx) = unbounded_channel();
+        let (receive_error_tx, receive_errors) = unbounded_channel();
+        let dht = std::sync::Arc::new(DhtState::new_internal(
+            local_id,
+            send_tx,
+            Some(routing),
+            None,
+            listen_addr,
+            PeerStore::new(local_id),
+            CancellationToken::new(),
+        ));
+        let worker = DhtWorker { dht: dht.clone() };
+        let token = dht.cancellation_token().clone();
+        let task = tokio::spawn(async move {
+            let bootstrap = [remote_addr.to_string()];
+            tokio::select! {
+                _ = token.cancelled() => Ok(()),
+                result = worker.start(socket, bind_opts, send_rx, &bootstrap, Some(receive_errors)) => result,
+            }
+        });
+        let tasks = TaskTracker::new();
+        let info_hash = Id20::new([7; 20]);
+        let mut peers = tracked(tasks.clone(), async { dht.get_peers(info_hash, None) }).await;
+
+        let next_query = async || {
+            let mut buf = [0; 2048];
+            loop {
+                let (len, source) = remote.recv_from(&mut buf).await.unwrap();
+                assert_eq!(source, listen_addr);
+                let message = bprotocol::deserialize_message::<ByteBufOwned>(&buf[..len]).unwrap();
+                if let MessageKind::GetPeersRequest(query) = message.kind {
+                    assert_eq!(query.info_hash, info_hash);
+                    break message.transaction_id;
+                }
+            }
+        };
+        let transaction_id = tokio::time::timeout(Duration::from_secs(3), next_query())
+            .await
+            .expect("the active search should send a get_peers query");
+
+        receive_error_tx
+            .send(io::ErrorKind::AddrNotAvailable.into())
+            .unwrap();
+        let port_holder = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match UdpSocket::bind(listen_addr).await {
+                    Ok(socket) => break socket,
+                    Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(error) => panic!("failed to bind the DHT port: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("the DHT should release its failed socket");
+
+        // Force the initial rebind to fail, then return the port to the DHT.
+        tokio::time::sleep(DhtWorker::REBIND_INITIAL_DELAY * 2).await;
+        drop(port_holder);
+
+        let discovered_peer = (Ipv4Addr::LOCALHOST, 12345).into();
+        let peer_response = |transaction_id, peer| {
+            let mut reply = Vec::new();
+            bprotocol::serialize_message(
+                &mut reply,
+                transaction_id,
+                None,
+                None,
+                MessageKind::Response(Response {
+                    id: remote_id,
+                    values: Some(vec![Compact(peer)]),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            reply
+        };
+        let reply = peer_response(transaction_id.clone(), discovered_peer);
+        let peer = tokio::time::timeout(Duration::from_secs(3), async {
+            let mut retry = tokio::time::interval(Duration::from_millis(25));
+            loop {
+                tokio::select! {
+                    peer = peers.next() => break peer,
+                    _ = retry.tick() => {
+                        remote.send_to(&reply, listen_addr).await.unwrap();
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the original search should receive a peer after the socket rebinds");
+        assert_eq!(peer, Some(discovered_peer));
+
+        // A search with one routing table node requeries at one eighth of the interval.
+        let query_timeout = crate::REQUERY_INTERVAL / 8 + Duration::from_secs(3);
+        let fresh_transaction_id = tokio::time::timeout(query_timeout, next_query())
+            .await
+            .expect("the original search should send a fresh query from the rebound socket");
+        assert_ne!(fresh_transaction_id, transaction_id);
+        let second_peer = (Ipv4Addr::LOCALHOST, 12346).into();
+        let reply = peer_response(fresh_transaction_id, second_peer);
+        remote.send_to(&reply, listen_addr).await.unwrap();
+        let peer = tokio::time::timeout(Duration::from_secs(3), peers.next())
+            .await
+            .expect("the original search should receive the reply to its fresh query");
+        assert_eq!(peer, Some(second_peer));
+
+        dht.cancellation_token().cancel();
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        drop(peers);
+        tasks.close();
+        tokio::time::timeout(Duration::from_secs(3), tasks.wait())
+            .await
+            .unwrap();
     }
 
     // On Windows, an ICMP port unreachable that comes back for an earlier send_to makes the next
