@@ -34,4 +34,5 @@ librqbit-dualstack-sockets.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-tracing-subscriber.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber = { workspace = true, features = ["registry"] }

@@ -1183,6 +1183,7 @@ impl DhtWorker {
         output_tx: Sender<(Message<ByteBufOwned>, SocketAddr)>,
         #[cfg(test)] mut receive_errors: Option<tokio::sync::mpsc::UnboundedReceiver<io::Error>>,
     ) -> crate::Result<()> {
+        const WARN_RETRY_DELAY: Duration = Duration::from_secs(2);
         const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
         let mut retry_delay = Self::REBIND_INITIAL_DELAY;
         loop {
@@ -1196,17 +1197,25 @@ impl DhtWorker {
                     &mut receive_errors,
                 )
                 .await;
-            match result {
-                Err(Error::Recv(error)) if should_rebind(&error) => {
-                    warn!(%error, "DHT UDP receive failed; rebinding the socket");
-                }
+            let receive_error = match result {
+                Err(Error::Recv(error)) if should_rebind(&error) => error,
                 result => return result,
-            }
+            };
+            debug!(error = %receive_error, "DHT UDP receive failed; rebinding the socket");
             drop(socket);
 
             let rebind = async {
                 loop {
                     tokio::time::sleep(retry_delay).await;
+                    // A successful receive resets the backoff, so this logs once
+                    // per prolonged interruption.
+                    if retry_delay == WARN_RETRY_DELAY {
+                        warn!(
+                            addr = %self.dht.listen_addr,
+                            error = %receive_error,
+                            "DHT UDP socket recovery has required multiple retries"
+                        );
+                    }
                     retry_delay = (retry_delay * 2).min(MAX_RETRY_DELAY);
                     match UdpSocket::bind_udp(self.dht.listen_addr, bind_opts) {
                         Ok(socket) => break socket,
@@ -1740,6 +1749,122 @@ mod tests {
         tasks.close();
         tokio::time::timeout(Duration::from_secs(3), tasks.wait())
             .await
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_rebind_warns_once_until_a_datagram_is_received() {
+        use std::{io, sync::Arc};
+
+        use tokio::sync::mpsc::{UnboundedSender, channel, unbounded_channel};
+        use tokio_util::sync::CancellationToken;
+        use tracing::{Event, Level, Subscriber, instrument::WithSubscriber};
+        use tracing_subscriber::{Layer, layer::Context, prelude::*};
+
+        use super::{BindOpts, DhtWorker};
+        use crate::{Id20, peer_store::PeerStore};
+
+        struct RecoveryEvents(UnboundedSender<Level>);
+
+        impl<S: Subscriber> Layer<S> for RecoveryEvents {
+            fn on_event(&self, event: &Event<'_>, _context: Context<'_, S>) {
+                let metadata = event.metadata();
+                let dht_target = module_path!().strip_suffix("::tests").unwrap();
+                if metadata.target() == dht_target
+                    && matches!(*metadata.level(), Level::INFO | Level::WARN)
+                {
+                    self.0.send(*metadata.level()).unwrap();
+                }
+            }
+        }
+
+        let bind_opts = BindOpts::default();
+        let socket =
+            super::UdpSocket::bind_udp((Ipv4Addr::LOCALHOST, 0).into(), bind_opts).unwrap();
+        let listen_addr = socket.bind_addr();
+        let id = Id20::new([1; 20]);
+        let (send_tx, send_rx) = unbounded_channel();
+        let (datagram_tx, mut datagrams) = channel(1);
+        let (receive_error_tx, receive_errors) = unbounded_channel();
+        let (event_tx, mut events) = unbounded_channel();
+        let subscriber = tracing_subscriber::registry().with(RecoveryEvents(event_tx));
+        let token = CancellationToken::new();
+        let dht = Arc::new(DhtState::new_internal(
+            id,
+            send_tx,
+            None,
+            None,
+            listen_addr,
+            PeerStore::new(id),
+            token.clone(),
+        ));
+        let worker = DhtWorker { dht };
+        let worker_token = token.clone();
+        let task = tokio::spawn(
+            async move {
+                tokio::select! {
+                    _ = worker_token.cancelled() => Ok(()),
+                    result = worker.framer(socket, bind_opts, send_rx, datagram_tx, Some(receive_errors)) => result,
+                }
+            }
+            .with_subscriber(subscriber),
+        );
+
+        let mut rebind = async || {
+            receive_error_tx
+                .send(io::ErrorKind::AddrNotAvailable.into())
+                .unwrap();
+            let mut warnings = 0;
+            tokio::time::timeout(Duration::from_secs(35), async {
+                loop {
+                    match events.recv().await.expect("the framer should keep running") {
+                        Level::WARN => warnings += 1,
+                        Level::INFO => break warnings,
+                        _ => unreachable!(),
+                    }
+                }
+            })
+            .await
+            .expect("the DHT should rebind and log its new socket")
+        };
+
+        assert_eq!(rebind().await, 0, "the first rebind should stay quiet");
+        // Each bind succeeds, but the socket receives another error before a datagram.
+        // Warn on the fourth attempt, which uses the two-second backoff.
+        for (attempt, expected_warnings) in (2..).zip([0, 0, 1, 0, 0, 0]) {
+            assert_eq!(rebind().await, expected_warnings, "attempt {attempt}");
+        }
+
+        // The real loopback datagram may arrive after the runtime's next poll.
+        tokio::time::resume();
+        let remote = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        remote
+            .send_to(
+                b"d1:ad2:id20:abcdefghij0123456789e1:q4:ping1:t2:aa1:y1:qe",
+                listen_addr,
+            )
+            .await
+            .unwrap();
+        let (message, source) = tokio::time::timeout(Duration::from_secs(3), datagrams.recv())
+            .await
+            .expect("the rebound socket should receive a datagram")
+            .unwrap();
+        assert!(matches!(message.kind, MessageKind::PingRequest(_)));
+        assert_eq!(source, remote.local_addr().unwrap());
+        tokio::time::pause();
+        let started_at = tokio::time::Instant::now();
+        assert_eq!(rebind().await, 0, "a new interruption should stay quiet");
+        assert!(
+            started_at.elapsed() < Duration::from_secs(1),
+            "a successful receive should reset the retry delay"
+        );
+
+        // Leave the event receiver alive until the scoped worker has stopped.
+        token.cancel();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
             .unwrap();
     }
 
