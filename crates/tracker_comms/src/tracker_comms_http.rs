@@ -39,10 +39,10 @@ pub struct TrackerRequest<'a> {
     pub trackerid: Option<&'a str>,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize)]
 pub struct TrackerError<'a> {
     #[serde(rename = "failure reason", borrow)]
-    pub failure_reason: ByteBuf<'a>,
+    _failure_reason: ByteBuf<'a>,
 }
 
 pub enum Peers<'a, AddrType> {

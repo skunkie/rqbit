@@ -26,6 +26,8 @@ use crate::tracker_comms_udp;
 use crate::tracker_comms_udp::UdpTrackerClient;
 use librqbit_core::hash_id::Id20;
 
+const MIN_HTTP_ANNOUNCE_INTERVAL: Duration = Duration::from_secs(5);
+
 pub struct TrackerComms {
     info_hash: Id20,
     peer_id: Id20,
@@ -156,7 +158,7 @@ impl TrackerComms {
                 "http" | "https" => Some(SupportedTracker::Http(t)),
                 "udp" => Some(SupportedTracker::Udp(t)),
                 _ => {
-                    debug!("unsupported tracker URL: {}", t);
+                    debug!(scheme = t.scheme(), "unsupported tracker URL scheme");
                     None
                 }
             })
@@ -166,7 +168,7 @@ impl TrackerComms {
             return None;
         }
 
-        tracing::trace!(?trackers);
+        trace!(count = trackers.len(), "starting tracker discovery");
 
         let (tx, mut rx) = tokio::sync::mpsc::channel::<SocketAddr>(16);
 
@@ -216,7 +218,7 @@ impl TrackerComms {
         let info_hash = self.info_hash;
         match url {
             SupportedTracker::Udp(url) => {
-                let span = debug_span!(parent: None, "udp_tracker", tracker = %url, info_hash = ?info_hash);
+                let span = debug_span!(parent: None, "udp_tracker", host = url.host_str(), port = url.port(), info_hash = ?info_hash);
                 self.task_single_tracker_monitor_udp(url, client.clone())
                     .instrument(span)
                     .right_future()
@@ -225,7 +227,9 @@ impl TrackerComms {
                 let span = debug_span!(
                     parent: None,
                     "http_tracker",
-                    tracker = %url,
+                    scheme = url.scheme(),
+                    host = url.host_str(),
+                    port = url.port_or_known_default(),
                     info_hash = ?info_hash
                 );
                 self.task_single_tracker_monitor_http(url)
@@ -236,7 +240,7 @@ impl TrackerComms {
     }
 
     async fn task_single_tracker_monitor_http(&self, tracker_url: Url) -> anyhow::Result<()> {
-        trace!(url=%tracker_url, "starting monitor");
+        trace!("starting tracker monitor");
         let mut event = Some(tracker_comms_http::TrackerRequestEvent::Started);
 
         loop {
@@ -290,32 +294,36 @@ impl TrackerComms {
         }
         url.set_query(Some(&queries));
 
-        let response: reqwest::Response = self.reqwest_client.get(url).send().await?;
+        let response: reqwest::Response = self
+            .reqwest_client
+            .get(url)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
         if !response.status().is_success() {
             anyhow::bail!("tracker responded with {:?}", response.status());
         }
-        let bytes = response.bytes().await?;
-        if let Ok((error, _)) =
-            bencode::from_bytes_with_rest::<tracker_comms_http::TrackerError>(&bytes)
-        {
-            anyhow::bail!(
-                "tracker returned failure. Failure reason: {}",
-                error.failure_reason
-            )
-        };
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        if bencode::from_bytes_with_rest::<tracker_comms_http::TrackerError>(&bytes).is_ok() {
+            // A tracker can echo a passkey from the request in its failure text.
+            bail!("tracker returned a failure response");
+        }
         let response = bencode::from_bytes_with_rest::<tracker_comms_http::TrackerResponse>(&bytes)
-            .map_err(|e| {
-                tracing::trace!("error deserializing TrackerResponse: {e:#}");
-                e.into_kind()
-            })?
+            .map_err(|e| e.into_kind())?
             .0;
 
         for peer in response.iter_peers() {
             self.tx.send(peer).await?;
         }
-        Ok(Duration::from_secs(
-            response.min_interval.unwrap_or(response.interval),
-        ))
+        let interval = Duration::from_secs(
+            response
+                .interval
+                .max(response.min_interval.unwrap_or_default()),
+        );
+        Ok(interval.max(MIN_HTTP_ANNOUNCE_INTERVAL))
     }
 
     async fn task_single_tracker_monitor_udp(
@@ -324,7 +332,7 @@ impl TrackerComms {
         client: UdpTrackerClient,
     ) -> anyhow::Result<()> {
         if url.scheme() != "udp" {
-            bail!("expected UDP scheme in {}", url);
+            bail!("expected a UDP tracker URL");
         }
         let (host, port) = (
             url.host().context("missing host")?,

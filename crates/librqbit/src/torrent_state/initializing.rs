@@ -77,8 +77,8 @@ impl TorrentStateInitializing {
         self.pause_requested.store(false, Ordering::Relaxed);
     }
 
-    pub(crate) fn is_pause_requested(&self) -> bool {
-        self.pause_requested.load(Ordering::Relaxed)
+    pub(crate) fn is_check_running(&self) -> bool {
+        self.check_running.load(Ordering::Acquire)
     }
 
     pub(crate) fn try_start_check(&self) -> bool {
@@ -224,6 +224,7 @@ impl TorrentStateInitializing {
     }
 
     pub async fn check(&self) -> anyhow::Result<TorrentStatePaused> {
+        self.checked_bytes.store(0, Ordering::Relaxed);
         let id: TorrentIdOrHash = self.shared.info_hash.into();
         let bitv_factory = self
             .shared

@@ -41,6 +41,7 @@ use tracing::warn;
 use crate::Session;
 use crate::chunk_tracker::ChunkTracker;
 use crate::file_info::FileInfo;
+use crate::file_ops::InitialCheckPaused;
 use crate::limits::LimitsConfig;
 use crate::piece_selector::PieceSelector;
 use crate::session::TorrentId;
@@ -105,6 +106,10 @@ pub(crate) struct ManagedTorrentLocked {
     //
     // This should change only on "unpause".
     pub(crate) paused: bool,
+    // The discovery stream from the latest start request during the initial check.
+    // A Mutex makes the stream Send-only behind this state's RwLock. The write
+    // guard already gives exclusive access, so callers use get_mut().
+    pub(crate) pending_peer_rx: parking_lot::Mutex<Option<PeerStream>>,
     pub(crate) state: ManagedTorrentState,
     pub(crate) only_files: Option<Vec<usize>>,
 }
@@ -121,6 +126,10 @@ pub(crate) struct ManagedTorrentOptions {
     pub output_folder: PathBuf,
     pub ratelimits: LimitsConfig,
     pub initial_peers: Vec<SocketAddr>,
+    // Keep the first source tracker for private torrents across pause and resume.
+    pub private_tracker: Option<url::Url>,
+    // The persisted source list can be reused to look up metadata, so keep extras separate.
+    pub additional_trackers: Vec<url::Url>,
     pub peer_limit: Option<usize>,
     pub disable_upload: bool,
     pub piece_selector: Option<Arc<dyn PieceSelector>>,
@@ -391,6 +400,7 @@ impl ManagedTorrent {
                 }
                 ManagedTorrentState::Initializing(init) => {
                     let init = init.clone();
+                    *g.pending_peer_rx.get_mut() = peer_rx;
                     init.clear_pause_request();
                     if !init.try_start_check() {
                         return Ok(());
@@ -414,32 +424,36 @@ impl ManagedTorrent {
                                 .context("bug: concurrent init semaphore was closed")?;
 
                             let check_result = init.check().await;
+                            let mut g = t.locked.write();
                             init.finish_check();
+                            if !matches!(
+                                &g.state,
+                                ManagedTorrentState::Initializing(current) if Arc::ptr_eq(current, &init)
+                            ) {
+                                debug!("torrent changed state during the initial check");
+                                return Ok(());
+                            }
 
+                            let start_paused = g.paused;
+                            let peer_rx = g.pending_peer_rx.get_mut().take();
                             match check_result {
                                 Ok(paused) => {
-                                    let mut g = t.locked.write();
-                                    if let ManagedTorrentState::Initializing(_) = &g.state {
-                                    } else {
-                                        debug!(
-                                            "no need to start torrent anymore, as it switched state from initializing"
-                                        );
-                                        return Ok(());
-                                    }
-
                                     g.state = ManagedTorrentState::Paused(paused);
                                     t.state_change_notify.notify_waiters();
                                     _start(&t, peer_rx, start_paused, session, Some(g), token)
                                 }
-                                Err(err) => {
-                                    if init.is_pause_requested() {
+                                Err(err) if err.is::<InitialCheckPaused>() => {
+                                    if start_paused {
                                         debug!("initial check paused");
                                         t.state_change_notify.notify_waiters();
                                         return Ok(());
                                     }
-
-                                    let result = anyhow::anyhow!("{:?}", err);
-                                    t.locked.write().state = ManagedTorrentState::Error(err);
+                                    // A resume can arrive after the check observes cancellation.
+                                    _start(&t, peer_rx, false, session, Some(g), token)
+                                }
+                                Err(err) => {
+                                    let result = anyhow::anyhow!("{err:?}");
+                                    g.state = ManagedTorrentState::Error(err);
                                     t.state_change_notify.notify_waiters();
                                     Err(result)
                                 }
@@ -491,6 +505,13 @@ impl ManagedTorrent {
             .upgrade()
             .context("session is dead, cannot start torrent")?;
         let mut g = self.locked.write();
+        if g.paused == start_paused
+            && let ManagedTorrentState::Initializing(init) = &g.state
+            && init.is_check_running()
+        {
+            // Keep the pending stream from the request that is already in effect.
+            return Ok(());
+        }
         g.paused = start_paused;
         let cancellation_token = session.cancellation_token().child_token();
 
@@ -576,6 +597,7 @@ impl ManagedTorrent {
             ManagedTorrentState::Initializing(init) => {
                 let init = init.clone();
                 g.paused = true;
+                *g.pending_peer_rx.get_mut() = None;
                 init.request_pause();
                 self.state_change_notify.notify_waiters();
                 Ok(())

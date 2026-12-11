@@ -1,6 +1,5 @@
 use std::{
     collections::{HashMap, hash_map::Entry},
-    ffi::CStr,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
@@ -114,8 +113,7 @@ pub struct AnnounceResponse {
 pub enum Response {
     Connect(ConnectionId),
     Announce(AnnounceResponse),
-    #[allow(dead_code)]
-    Error(String),
+    Error,
     Unknown,
 }
 
@@ -209,13 +207,8 @@ impl Response {
                 })
             }
             ACTION_ERROR => {
-                let msg = CStr::from_bytes_with_nul(buf)
-                    .ok()
-                    .and_then(|s| s.to_str().ok())
-                    .or_else(|| std::str::from_utf8(buf).ok())
-                    .unwrap_or("<invalid UTF-8>")
-                    .to_owned();
-                return Ok(Response::Error(msg));
+                // The remote error payload can contain secrets and is not needed for retry.
+                return Ok(Response::Error);
             }
             _ => bail!("unsupported action {action}"),
         };
@@ -370,8 +363,8 @@ impl UdpTrackerClient {
             .context("timeout connecting")?
             .context("sender dead")?;
         match &response {
-            Response::Error(e) => {
-                anyhow::bail!("remote errored: {e}")
+            Response::Error => {
+                anyhow::bail!("tracker returned a failure response")
             }
             Response::Unknown => {
                 anyhow::bail!("remote replied with something we could not parse")
@@ -432,6 +425,14 @@ mod tests {
         let b = include_bytes!("../resources/test/udp-tracker-announce-response.bin");
         let (tid, response) = Response::parse(b, false).unwrap();
         dbg!(tid, response);
+    }
+
+    #[test]
+    fn tracker_failure_does_not_retain_its_payload() -> anyhow::Result<()> {
+        let packet = b"\0\0\0\x03\0\0\0\x01fixture-secret";
+        let (_, response) = Response::parse(packet, false)?;
+        assert!(matches!(response, Response::Error));
+        Ok(())
     }
 
     #[ignore]

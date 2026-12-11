@@ -2,7 +2,7 @@ pub mod json;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 
-use std::{collections::HashSet, path::PathBuf};
+use std::path::PathBuf;
 
 use anyhow::Context;
 use async_trait::async_trait;
@@ -26,7 +26,9 @@ pub struct SerializedTorrent {
     info_hash: Id20,
     #[serde(skip)]
     torrent_bytes: Bytes,
-    trackers: HashSet<String>,
+    trackers: Vec<String>,
+    #[serde(default)]
+    trackers_are_source_urls: bool,
     output_folder: PathBuf,
     only_files: Option<Vec<usize>>,
     is_paused: bool,
@@ -40,12 +42,14 @@ impl SerializedTorrent {
         let add_torrent = if !self.torrent_bytes.is_empty() {
             AddTorrent::TorrentFileBytes(self.torrent_bytes)
         } else {
-            let magnet = Magnet::from_id20(
-                self.info_hash,
-                self.trackers.into_iter().collect(),
-                self.only_files.clone(),
-            )
-            .to_string();
+            // Legacy lists can mix source URLs with opt-in trackers. Without
+            // metadata, using that list could announce to an opt-in tracker.
+            anyhow::ensure!(
+                self.trackers_are_source_urls || self.trackers.is_empty(),
+                "cannot restore a torrent without metadata or known source trackers"
+            );
+            let magnet = Magnet::from_id20(self.info_hash, self.trackers, self.only_files.clone())
+                .to_string();
             AddTorrent::from_url(magnet)
         };
 
@@ -95,4 +99,34 @@ where
     D: Deserializer<'de>,
 {
     Id20::deserialize(deserializer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn magnet_fallback_requires_source_tracker_provenance() -> anyhow::Result<()> {
+        let trackers = ["http://127.0.0.1:2/announce", "http://127.0.0.1:1/announce"];
+        let legacy = serde_json::json!({
+            "info_hash": Id20::new([42; 20]).as_string(),
+            "trackers": trackers,
+            "output_folder": "fixture",
+            "only_files": null,
+            "is_paused": false,
+        });
+        let torrent: SerializedTorrent = serde_json::from_value(legacy.clone())?;
+        assert!(torrent.into_add_torrent().is_err());
+
+        let mut marked = legacy;
+        marked["trackers_are_source_urls"] = true.into();
+        let torrent: SerializedTorrent = serde_json::from_value(marked)?;
+        let (source, options) = torrent.into_add_torrent()?;
+        let AddTorrent::Url(magnet) = source else {
+            anyhow::bail!("expected a magnet fallback");
+        };
+        assert_eq!(Magnet::parse(&magnet)?.trackers, trackers);
+        assert!(options.trackers.is_none());
+        Ok(())
+    }
 }

@@ -35,7 +35,10 @@ impl TorrentsTableRecord {
             SerializedTorrent {
                 info_hash: Id20::from_bytes(&self.info_hash).ok()?,
                 torrent_bytes: self.torrent_bytes.into(),
-                trackers: self.trackers.into_iter().collect(),
+                trackers: self.trackers,
+                // The row stores metadata alongside the trackers. Its schema
+                // has no way to tell whether a tracker-only row predates source tracking.
+                trackers_are_source_urls: false,
                 output_folder: PathBuf::from(self.output_folder),
                 only_files: self
                     .only_files

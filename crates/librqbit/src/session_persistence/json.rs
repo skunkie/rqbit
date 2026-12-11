@@ -135,13 +135,22 @@ impl JsonSessionPersistenceStore {
             bail!("storages other than FilesystemStorageFactory are not supported");
         }
 
+        let shared = torrent.shared();
+        // Keep the private torrent's first source first when reconstructing a
+        // magnet after metadata loss. The rest of the source set is unordered.
+        let first = shared.options.private_tracker.as_ref();
         let st = SerializedTorrent {
-            trackers: torrent
-                .shared()
-                .trackers
-                .iter()
-                .map(|u| u.to_string())
+            trackers: first
+                .into_iter()
+                .chain(
+                    shared
+                        .trackers
+                        .iter()
+                        .filter(|tracker| Some(*tracker) != first),
+                )
+                .map(|tracker| tracker.to_string())
                 .collect(),
+            trackers_are_source_urls: true,
             info_hash: torrent.info_hash(),
             // we don't serialize this here, but to a file instead.
             torrent_bytes: Default::default(),
