@@ -12,24 +12,32 @@ use tokio::sync::{
     Notify,
     mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
 };
-use tracing::debug;
 
 use crate::peer_connection::WriterRequest;
 use crate::stream_connect::ConnectionKind;
 use crate::type_aliases::BF;
 
-use super::PeerStates;
+use super::{PeerStates, peers::Disconnect};
 
 pub(crate) type InflightRequest = ChunkInfo;
 pub(crate) type PeerRx = UnboundedReceiver<WriterRequest>;
 pub(crate) type PeerTx = UnboundedSender<WriterRequest>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Destination {
+    SourceOnly,
+    // No attempt or retry timer yet. Discovery can activate this listener.
+    Advertised,
+    Known,
+    BackingOff(u64),
+}
 
 #[derive(Debug)]
 pub(crate) struct Peer {
     pub addr: SocketAddr,
     state: PeerState,
     pub stats: stats::atomic::PeerStats,
-    pub outgoing_address: Option<SocketAddr>,
+    destination: Destination,
 }
 
 impl Peer {
@@ -48,68 +56,136 @@ impl Peer {
             addr,
             state,
             stats: Default::default(),
-            outgoing_address: None,
+            destination: Destination::SourceOnly,
         }
     }
 
-    pub fn new_with_outgoing_address(addr: SocketAddr) -> Self {
+    pub fn new_outgoing(addr: SocketAddr, state: PeerState) -> Self {
         Self {
             addr,
-            outgoing_address: Some(addr),
+            destination: Destination::Advertised,
             stats: Default::default(),
-            state: Default::default(),
+            state,
         }
+    }
+
+    pub fn dialable(&self) -> bool {
+        self.destination != Destination::SourceOnly
+    }
+
+    pub fn confirm_listener(&mut self) {
+        if !self.dialable() {
+            self.destination = Destination::Advertised;
+        }
+    }
+
+    pub fn untried_listener(&self) -> bool {
+        self.destination == Destination::Advertised
+            && matches!(self.state, PeerState::Dead | PeerState::NotNeeded)
+    }
+
+    pub fn discover(&mut self, counters: &PeerStates) -> Option<SocketAddr> {
+        // An announcement during an incoming connection confirms its port,
+        // but does not count as an outgoing attempt.
+        if matches!(self.state, PeerState::Live(_)) {
+            self.confirm_listener();
+            return None;
+        }
+        if self.untried_listener() {
+            self.mark_queued(counters);
+            return Some(self.addr);
+        }
+        None
+    }
+
+    // A retry may outlive an explicit reconnect or even a replacement
+    // entry at the same address. Only its original owner can consume it.
+    pub(super) fn begin_retry(&mut self) -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.destination = Destination::BackingOff(id);
+        id
+    }
+
+    pub(super) fn retry_elapsed(&mut self, id: u64, peers: &PeerStates) -> bool {
+        if self.destination != Destination::BackingOff(id) {
+            return false;
+        }
+        self.destination = Destination::Known;
+        if matches!(self.state, PeerState::Dead) {
+            self.mark_queued(peers);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn finish_disconnect(&mut self, disconnect: Disconnect, peers: &PeerStates) -> bool {
+        // An eviction wakes deferred seeds, but only an explicit reconnect
+        // can override a pending retry after an incoming failure.
+        if matches!(self.destination, Destination::BackingOff(_)) && !disconnect.closing {
+            if disconnect.overlaps_dead_scan(peers) {
+                self.stats.reset_backoff();
+                self.mark_queued(peers);
+                return true;
+            }
+            if disconnect.needed {
+                self.set_state(PeerState::Dead, peers);
+                return false;
+            }
+        }
+        let next = disconnect.next_state(peers);
+        // If the retry elapsed during an incoming takeover, we still owe
+        // the outgoing dial. A pending timer will do that work itself.
+        if matches!(next, PeerState::Queued)
+            || (matches!(next, PeerState::Dead) && self.destination == Destination::Known)
+        {
+            self.mark_queued(peers);
+            return true;
+        }
+        self.set_state(next, peers);
+        false
+    }
+
+    pub fn mark_queued(&mut self, counters: &PeerStates) {
+        if matches!(self.destination, Destination::BackingOff(_)) {
+            self.destination = Destination::Known;
+        }
+        self.set_state(PeerState::Queued, counters);
     }
 
     pub(crate) fn reconnect_not_needed_peer(
         &mut self,
         counters: &PeerStates,
     ) -> Option<SocketAddr> {
-        if let PeerState::NotNeeded = self.get_state() {
-            match self.outgoing_address {
-                None => None,
-                Some(socket_addr) if self.addr == socket_addr => {
-                    self.set_state(PeerState::Queued, counters);
-                    Some(socket_addr)
-                }
-                Some(socket_addr) => {
-                    debug!(
-                        peer = %self.addr,
-                        outgoing_addr = %socket_addr,
-                        "peer will by retried on different address",
-                    );
-                    Some(socket_addr)
-                }
-            }
-        } else {
-            None
+        if !self.dialable() || !matches!(self.get_state(), PeerState::NotNeeded) {
+            return None;
         }
+        self.mark_queued(counters);
+        Some(self.addr)
     }
 
     /// Queues a dead peer that can be dialed, resetting its backoff.
     pub(crate) fn reconnect_dead_peer(&mut self, counters: &PeerStates) -> Option<SocketAddr> {
-        if !matches!(self.get_state(), PeerState::Dead) {
+        if !self.dialable() || !matches!(self.get_state(), PeerState::Dead) {
             return None;
         }
-        let socket_addr = self.outgoing_address?;
         self.stats.reset_backoff();
-        self.set_state(PeerState::Queued, counters);
-        Some(socket_addr)
+        self.mark_queued(counters);
+        Some(self.addr)
     }
 }
 
 #[derive(Debug, Default)]
 pub(crate) enum PeerState {
     #[default]
-    // Will be tried to be connected as soon as possible.
+    // Awaiting a dial attempt. An incoming connection can take over first.
     Queued,
     Connecting(PeerTx),
     Live(LivePeerState),
-    // There was an error, and it's waiting for exponential backoff.
+    // Disconnected after an error. A retry may be pending, or an advertised
+    // listener may be waiting for discovery or an explicit reconnect.
     Dead,
-    // We don't need to do anything with the peer any longer.
-    // The peer has the full torrent, and we have the full torrent, so no need
-    // to keep talking to it.
+    // Deferred because download demand ended or both peers have all pieces.
     NotNeeded,
 }
 
@@ -150,8 +226,8 @@ impl Peer {
         for counter in [&counters.session_stats, &counters.stats] {
             counter.dec(&self.state);
         }
-        if let (Some(addr), PeerState::Live(..)) = (self.outgoing_address, &self.state) {
-            counters.live_outgoing_peers.write().remove(&addr);
+        if self.dialable() && matches!(&self.state, PeerState::Live(..)) {
+            counters.live_outgoing_peers.write().remove(&self.addr);
         }
     }
 
@@ -159,7 +235,7 @@ impl Peer {
         for counter in [&counters.session_stats, &counters.stats] {
             counter.incdec(&self.state, &new);
         }
-        if self.outgoing_address.is_none() {
+        if !self.dialable() {
             if let Some(count) = counters.activity.terminal_count(&self.state) {
                 count.fetch_sub(1, Ordering::Relaxed);
             }
@@ -167,9 +243,9 @@ impl Peer {
                 count.fetch_add(1, Ordering::Relaxed);
             }
         }
-        if let Some(addr) = self.outgoing_address {
+        if self.dialable() {
             if matches!(&self.state, PeerState::Live(..)) {
-                counters.live_outgoing_peers.write().remove(&addr);
+                counters.live_outgoing_peers.write().remove(&self.addr);
             }
             if matches!(&new, PeerState::Live(..))
                 && self
@@ -179,7 +255,7 @@ impl Peer {
                     .load(Ordering::Relaxed)
                     > 0
             {
-                counters.live_outgoing_peers.write().insert(addr);
+                counters.live_outgoing_peers.write().insert(self.addr);
             }
         }
 
@@ -200,11 +276,14 @@ impl Peer {
         }
     }
 
-    pub fn idle_to_connecting(&mut self, counters: &PeerStates) -> Option<(PeerRx, PeerTx)> {
+    pub fn queued_to_connecting(&mut self, counters: &PeerStates) -> Option<(PeerRx, PeerTx)> {
         match &self.state {
-            PeerState::Queued | PeerState::NotNeeded => {
+            PeerState::Queued => {
                 let (tx, rx) = unbounded_channel();
                 let tx_2 = tx.clone();
+                // An incoming connection can take over a queued address before
+                // we dial. Only an actual outgoing attempt consumes discovery.
+                self.destination = Destination::Known;
                 self.set_state(PeerState::Connecting(tx), counters);
                 Some((rx, tx_2))
             }
@@ -269,6 +348,10 @@ pub(crate) struct LivePeerState {
 
     pub peer_interested: bool,
 
+    // Keep the live state (including inflight work) until the task exits.
+    // A graceful close can race with renewed demand, even on a socket error.
+    pub closing: bool,
+
     // This is used to track the pieces the peer has.
     pub bitfield: BF,
 
@@ -305,6 +388,7 @@ impl LivePeerState {
             peer_id,
             client_name: None,
             peer_interested: initial_interested,
+            closing: false,
             bitfield: BF::default(),
             seeder: false,
             inflight_requests: Default::default(),
@@ -313,6 +397,16 @@ impl LivePeerState {
             tx,
             connection_kind,
         }
+    }
+
+    pub fn request_close(&mut self) -> crate::Result<()> {
+        if !self.closing {
+            self.tx
+                .send(WriterRequest::Disconnect(Ok(())))
+                .map_err(|_| crate::Error::PeerTaskDead)?;
+            self.closing = true;
+        }
+        Ok(())
     }
 
     pub fn has_full_torrent(&self, total_pieces: usize) -> bool {

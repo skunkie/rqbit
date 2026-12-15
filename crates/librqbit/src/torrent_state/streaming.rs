@@ -65,6 +65,14 @@ impl TorrentStreams {
         self.next_stream_id.fetch_add(1, Ordering::Relaxed)
     }
 
+    fn register(&self, id: StreamId, state: StreamState, reconnect: impl FnOnce(usize)) {
+        let file_id = state.file_id;
+        // A worker may check demand as soon as the first peer is queued.
+        // Publish the stream and release the shard before waking peers.
+        self.streams.insert(id, state);
+        reconnect(file_id);
+    }
+
     fn register_waker(&self, stream_id: StreamId, waker: Waker) {
         if let Some(mut s) = self.streams.get_mut(&stream_id) {
             let vm = s.value_mut();
@@ -369,8 +377,7 @@ impl ManagedTorrent {
             torrent: self,
             metadata,
         };
-        s.torrent.maybe_reconnect_needed_peers_for_file(file_id);
-        streams.streams.insert(
+        streams.register(
             s.stream_id,
             StreamState {
                 file_id,
@@ -378,6 +385,9 @@ impl ManagedTorrent {
                 waker: None,
                 file_len: fd_len,
                 file_abs_offset: fd_offset,
+            },
+            |file| {
+                s.torrent.maybe_reconnect_needed_peers_for_file(file);
             },
         );
 
@@ -436,6 +446,27 @@ impl FileStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn immediate_reconnect_sees_demand_for_an_unselected_file() {
+        let streams = TorrentStreams::default();
+        let unfinished = 1;
+        streams.register(
+            streams.next_id(),
+            StreamState {
+                file_id: unfinished,
+                file_len: 16384,
+                file_abs_offset: 16384,
+                position: 0,
+                waker: None,
+            },
+            |_| {
+                // When selected files are complete, this is the only demand
+                // the peer queue consumer can see.
+                assert!(streams.streamed_file_ids().any(|id| id == unfinished));
+            },
+        );
+    }
 
     #[test]
     fn piece_demand_follows_the_active_stream_ranges() -> anyhow::Result<()> {

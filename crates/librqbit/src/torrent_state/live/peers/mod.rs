@@ -6,7 +6,6 @@ use librqbit_core::lengths::ValidPieceIndex;
 use parking_lot::RwLock;
 
 use crate::{
-    Error,
     torrent_state::utils::{TimedExistence, atomic_dec, atomic_inc},
     type_aliases::{BF, PeerHandle},
 };
@@ -84,8 +83,67 @@ impl Activity {
     }
 }
 
+// Snapshot completed scans before teardown. Compare to starts under the
+// destination shard: even a scan already past that shard is then visible.
+#[must_use]
+pub(super) struct ReconnectScan<'a>(&'a AtomicU32);
+
+impl Drop for ReconnectScan<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Relaxed);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ReconnectScans {
+    started: AtomicU32,
+    completed: AtomicU32,
+}
+
+impl ReconnectScans {
+    pub(super) fn begin(&self) -> ReconnectScan<'_> {
+        self.started.fetch_add(1, Relaxed);
+        ReconnectScan(&self.completed)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct CompletedScans {
+    dead: u32,
+    deferred: u32,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Disconnect {
+    pub completed_scans: CompletedScans,
+    pub needed: bool,
+    pub closing: bool,
+}
+
+impl Disconnect {
+    pub(super) fn overlaps_dead_scan(self, peers: &PeerStates) -> bool {
+        self.completed_scans.dead != peers.dead_scans.started.load(Relaxed)
+    }
+
+    pub fn next_state(self, peers: &PeerStates) -> PeerState {
+        if (self.closing && self.needed)
+            || self.overlaps_dead_scan(peers)
+            || self.completed_scans.deferred != peers.deferred_scans.started.load(Relaxed)
+        {
+            PeerState::Queued
+        } else if self.needed {
+            PeerState::Dead
+        } else {
+            PeerState::NotNeeded
+        }
+    }
+}
+
 pub(crate) struct PeerStates {
     serial: u32,
+    pub(super) disable_upload: bool,
+    pub(super) dead_scans: ReconnectScans,
+    pub(super) deferred_scans: ReconnectScans,
     pub activity: Activity,
     pub session_stats: Arc<AggregatePeerStatsAtomic>,
 
@@ -104,11 +162,14 @@ impl Drop for PeerStates {
 }
 
 impl PeerStates {
-    pub fn new(session_stats: Arc<AggregatePeerStatsAtomic>) -> Self {
+    pub fn new(session_stats: Arc<AggregatePeerStatsAtomic>, disable_upload: bool) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(1);
         Self {
             session_stats,
+            disable_upload,
             serial: NEXT.fetch_add(1, Relaxed),
+            dead_scans: Default::default(),
+            deferred_scans: Default::default(),
             activity: Default::default(),
             live_outgoing_peers: Default::default(),
             stats: Default::default(),
@@ -153,21 +214,77 @@ impl PeerStates {
         self.stats.snapshot()
     }
 
+    pub(super) fn completed_scans(&self) -> CompletedScans {
+        CompletedScans {
+            dead: self.dead_scans.completed.load(Relaxed),
+            deferred: self.deferred_scans.completed.load(Relaxed),
+        }
+    }
+
     pub fn add_if_not_seen(&self, addr: SocketAddr) -> Option<PeerHandle> {
+        self.insert_outgoing(addr, None)
+    }
+
+    /// Publish after releasing the source entry, which may share this shard.
+    /// Return the address only if the caller must send a queue message.
+    pub(super) fn remember_listener(
+        &self,
+        addr: SocketAddr,
+        disconnect: Disconnect,
+    ) -> Option<PeerHandle> {
+        self.insert_outgoing(addr, Some(disconnect))
+    }
+
+    fn insert_outgoing(
+        &self,
+        addr: SocketAddr,
+        advertised: Option<Disconnect>,
+    ) -> Option<PeerHandle> {
         use dashmap::mapref::entry::Entry;
         match self.states.entry(addr) {
-            Entry::Occupied(_) => None,
+            Entry::Occupied(mut entry) => {
+                let peer = entry.get_mut();
+                let Some(disconnect) = advertised else {
+                    // For download-only torrents, streams, file selection and
+                    // eviction wake deferred peers. Discovery alone is not demand.
+                    if self.disable_upload && matches!(peer.get_state(), PeerState::NotNeeded) {
+                        return None;
+                    }
+                    return peer.discover(self);
+                };
+                peer.confirm_listener();
+                // A returning seed can advertise the same listener from a
+                // different source port. Only dormant listeners have no
+                // connection or outgoing retry to preserve.
+                if peer.untried_listener() {
+                    match disconnect.next_state(self) {
+                        PeerState::Queued => {
+                            peer.mark_queued(self);
+                            return Some(addr);
+                        }
+                        PeerState::NotNeeded => {
+                            peer.set_not_needed(self);
+                        }
+                        // A failure must not hide a seed from later eviction.
+                        _ => {}
+                    }
+                }
+                None
+            }
             Entry::Vacant(vac) => {
-                let _entry = vac.insert(Peer::new_with_outgoing_address(addr));
-                atomic_inc(&self.stats.queued);
-                atomic_inc(&self.session_stats.queued);
-
-                atomic_inc(&self.stats.seen);
-                atomic_inc(&self.session_stats.seen);
-                Some(addr)
+                let state = advertised.map_or(PeerState::Queued, |d| d.next_state(self));
+                let queued = matches!(state, PeerState::Queued);
+                let peer = Peer::new_outgoing(addr, state);
+                for stats in [&self.stats, &self.session_stats] {
+                    stats.inc(peer.get_state());
+                    atomic_inc(&stats.seen);
+                }
+                vac.insert(peer);
+                queued.then_some(addr)
             }
         }
     }
+
     pub fn with_peer<R>(&self, addr: PeerHandle, f: impl FnOnce(&Peer) -> R) -> Option<R> {
         self.states.get(&addr).map(|e| f(e.value()))
     }
@@ -198,10 +315,16 @@ impl PeerStates {
             .flatten()
     }
 
-    pub fn drop_peer(&self, handle: PeerHandle) -> Option<Peer> {
+    #[cfg(test)]
+    fn drop_peer(&self, handle: PeerHandle) -> Option<Peer> {
         let p = self.states.remove(&handle).map(|r| r.1)?;
+        self.account_removal(&p);
+        Some(p)
+    }
+
+    pub(super) fn account_removal(&self, p: &Peer) {
         let s = p.get_state();
-        if p.outgoing_address.is_none()
+        if !p.dialable()
             && let Some(count) = self.activity.terminal_count(s)
         {
             atomic_dec(count);
@@ -209,19 +332,17 @@ impl PeerStates {
         atomic_inc(&self.activity.removed);
         self.stats.dec(s);
         self.session_stats.dec(s);
-
-        Some(p)
     }
 
-    pub fn is_peer_not_interested_and_has_full_torrent(
-        &self,
-        handle: PeerHandle,
-        total_pieces: usize,
-    ) -> bool {
-        self.with_live(handle, |live| {
-            !live.peer_interested && live.has_full_torrent(total_pieces)
+    pub fn close_idle_seed(&self, handle: PeerHandle, total_pieces: usize) -> crate::Result<bool> {
+        self.with_live_mut(handle, "close_idle_seed", |live| {
+            if live.peer_interested || !live.has_full_torrent(total_pieces) {
+                return Ok(false);
+            }
+            live.request_close()?;
+            Ok(true)
         })
-        .unwrap_or(false)
+        .unwrap_or(Ok(false))
     }
 
     pub fn mark_peer_interested(&self, handle: PeerHandle, is_interested: bool) -> Option<bool> {
@@ -257,14 +378,19 @@ impl PeerStates {
         self.session_stats.seeder_flag_changed(seeder);
     }
 
-    pub fn mark_peer_connecting(&self, h: PeerHandle) -> crate::Result<(PeerRx, PeerTx)> {
-        let rx = self
-            .with_peer_mut(h, "mark_peer_connecting", |peer| {
-                peer.idle_to_connecting(self)
-                    .ok_or(Error::BugInvalidPeerState)
-            })
-            .ok_or(Error::BugPeerNotFound)??;
-        Ok(rx)
+    // Waiting for a permit and scheduling the task both leave time for an
+    // incoming takeover. Claim the queue entry only if demand still exists.
+    pub fn try_start_dial(
+        &self,
+        addr: PeerHandle,
+        needed: impl FnOnce() -> bool,
+    ) -> Option<(PeerRx, PeerTx)> {
+        self.with_peer_mut(addr, "try_start_dial", |peer| {
+            if !self.dial_needed(peer, needed) {
+                return None;
+            }
+            peer.queued_to_connecting(self)
+        })?
     }
 
     pub fn reset_peer_backoff(&self, handle: PeerHandle) {
@@ -273,11 +399,23 @@ impl PeerStates {
         });
     }
 
-    pub fn mark_peer_not_needed(&self, handle: PeerHandle) -> Option<PeerState> {
-        let prev = self.with_peer_mut(handle, "mark_peer_not_needed", |peer| {
-            peer.set_not_needed(self)
-        })?;
-        Some(prev)
+    // Check demand under the shard lock. An eviction must either be visible
+    // here or see NotNeeded in its subsequent scan. A stale queue message
+    // cannot overwrite an incoming connection that took over the address.
+    pub fn should_dial(&self, handle: PeerHandle, needed: impl FnOnce() -> bool) -> bool {
+        self.with_peer_mut(handle, "should_dial", |peer| self.dial_needed(peer, needed))
+            .unwrap_or(false)
+    }
+
+    fn dial_needed(&self, peer: &mut Peer, needed: impl FnOnce() -> bool) -> bool {
+        if !matches!(peer.get_state(), PeerState::Queued) {
+            return false;
+        }
+        if !self.disable_upload || needed() {
+            return true;
+        }
+        peer.set_not_needed(self);
+        false
     }
 
     pub(crate) fn on_steal(
@@ -360,7 +498,8 @@ mod tests {
             .unwrap();
         let s = p.try_snapshot().unwrap();
         assert_eq!((s.dead, s.dead_without_address), (2, 1));
-        p.mark_peer_not_needed(addr).unwrap();
+        p.with_peer_mut(addr, "test", |peer| peer.set_not_needed(&p))
+            .unwrap();
         let s = p.try_snapshot().unwrap();
         assert_eq!(
             (s.dead_without_address, s.not_needed_without_address),
@@ -368,6 +507,333 @@ mod tests {
         );
         p.drop_peer(addr).unwrap();
         assert_eq!(p.try_snapshot().unwrap().not_needed_without_address, 0);
+    }
+
+    fn disconnect(needed: bool) -> Disconnect {
+        Disconnect {
+            completed_scans: CompletedScans::default(),
+            needed,
+            closing: false,
+        }
+    }
+
+    #[test]
+    fn advertised_listener_does_not_replace_a_known_seed_or_queue_it_twice() {
+        let peers = make_peer_states();
+        let addr = "127.0.0.1:1234".parse().unwrap();
+        assert_eq!(peers.remember_listener(addr, disconnect(false)), None);
+        assert_eq!(peers.remember_listener(addr, disconnect(true)), None);
+        assert_eq!(peers.stats().not_needed, 1);
+        assert_eq!(peers.stats().seen, 1);
+        assert_eq!(
+            peers.with_peer_mut(addr, "test", |p| p.reconnect_not_needed_peer(&peers)),
+            Some(Some(addr))
+        );
+        assert_eq!(peers.remember_listener(addr, disconnect(true)), None);
+        assert_eq!(peers.stats().queued, 1);
+        assert_eq!(peers.stats().dead, 0);
+        assert_eq!(peers.session_stats.snapshot().queued, 1);
+    }
+
+    #[test]
+    fn reconnect_during_listener_handoff_queues_the_destination_once() {
+        let peers = make_peer_states();
+        let addr = "127.0.0.1:1234".parse().unwrap();
+        let pending = disconnect(false);
+        drop(peers.deferred_scans.begin());
+        assert_eq!(peers.remember_listener(addr, pending), Some(addr));
+        assert_eq!(peers.add_if_not_seen(addr), None);
+        assert_eq!(peers.stats().queued, 1);
+        assert_eq!(peers.stats().not_needed, 0);
+    }
+
+    #[test]
+    fn listener_published_after_a_scan_passed_its_shard_is_queued_once() {
+        let peers = make_peer_states();
+        let addr = "127.0.0.1:1234".parse().unwrap();
+        let scan = peers.deferred_scans.begin();
+        assert!(!peers.states.contains_key(&addr));
+        let pending = Disconnect {
+            completed_scans: peers.completed_scans(),
+            ..disconnect(true)
+        };
+        assert!(matches!(pending.next_state(&peers), PeerState::Queued));
+        drop(scan);
+        assert_eq!(peers.remember_listener(addr, pending), Some(addr));
+        assert_eq!(peers.add_if_not_seen(addr), None);
+        assert_eq!(peers.stats().queued, 1);
+        let later = Disconnect {
+            completed_scans: peers.completed_scans(),
+            ..disconnect(true)
+        };
+        assert!(matches!(later.next_state(&peers), PeerState::Dead));
+    }
+
+    #[test]
+    fn discovery_preserves_outgoing_backoff_after_listener_activation() {
+        let peers = make_peer_states();
+        let addr = "127.0.0.1:1234".parse().unwrap();
+        assert_eq!(peers.remember_listener(addr, disconnect(true)), None);
+        assert_eq!(peers.add_if_not_seen(addr), Some(addr));
+        let _connection = peers.try_start_dial(addr, || true).unwrap();
+        peers
+            .with_peer_mut(addr, "failed attempt", |peer| {
+                peer.set_state(PeerState::Dead, &peers)
+            })
+            .unwrap();
+        assert_eq!(peers.add_if_not_seen(addr), None);
+        let closing = Disconnect {
+            closing: true,
+            ..disconnect(true)
+        };
+        assert_eq!(peers.remember_listener(addr, closing), None);
+        assert_eq!(peers.remember_listener(addr, disconnect(false)), None);
+        assert_eq!(peers.stats().dead, 1);
+        assert_eq!(peers.stats().queued, 0);
+    }
+
+    #[test]
+    fn discovery_during_an_incoming_connection_does_not_consume_a_dial() {
+        let peers = make_peer_states();
+        let addr = "127.0.0.1:1234".parse().unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let peer = Peer::new_live_for_incoming_connection(
+            addr,
+            Id20::default(),
+            tx,
+            &peers,
+            ConnectionKind::Tcp,
+        );
+        peers.states.insert(addr, peer);
+        assert_eq!(peers.add_if_not_seen(addr), None);
+        peers
+            .with_peer_mut(addr, "incoming failure", |p| {
+                p.set_state(PeerState::Dead, &peers)
+            })
+            .unwrap();
+        assert_eq!(peers.add_if_not_seen(addr), Some(addr));
+        assert_eq!(peers.add_if_not_seen(addr), None);
+        assert_eq!(peers.stats().queued, 1);
+    }
+
+    #[test]
+    fn expired_retry_during_incoming_takeover_requeues_on_failure() {
+        let peers = make_peer_states();
+        let addr = "127.0.0.1:1234".parse().unwrap();
+        peers.add_if_not_seen(addr).unwrap();
+        let _connection = peers.try_start_dial(addr, || true).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        peers
+            .with_peer_mut(addr, "takeover", |peer| {
+                peer.set_state(PeerState::Dead, &peers);
+                let retry = peer.begin_retry();
+                peer.incoming_connection(Id20::default(), tx, &peers, ConnectionKind::Tcp)
+                    .unwrap();
+                assert!(!peer.retry_elapsed(retry, &peers));
+                assert!(peer.finish_disconnect(disconnect(true), &peers));
+            })
+            .unwrap();
+        assert_eq!(peers.stats().queued, 1);
+        assert_eq!(peers.add_if_not_seen(addr), None);
+        assert_eq!(peers.remember_listener(addr, disconnect(false)), None);
+        assert_eq!(peers.stats().queued, 1);
+    }
+
+    #[test]
+    fn incoming_failure_preserves_pending_backoff_and_ignores_superseded_timers() {
+        let peers = make_peer_states();
+        let addr = "127.0.0.1:1234".parse().unwrap();
+        peers.add_if_not_seen(addr).unwrap();
+        let _connection = peers.try_start_dial(addr, || true).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        peers
+            .with_peer_mut(addr, "takeover", |peer| {
+                peer.set_state(PeerState::Dead, &peers);
+                let old = peer.begin_retry();
+                peer.incoming_connection(Id20::default(), tx, &peers, ConnectionKind::Tcp)
+                    .unwrap();
+                assert!(!peer.finish_disconnect(disconnect(true), &peers));
+                assert_eq!(peer.discover(&peers), None);
+                assert_eq!(peer.reconnect_dead_peer(&peers), Some(addr));
+                let _new_connection = peer.queued_to_connecting(&peers).unwrap();
+                peer.set_state(PeerState::Dead, &peers);
+                let current = peer.begin_retry();
+                assert!(!peer.retry_elapsed(old, &peers));
+                assert!(peer.retry_elapsed(current, &peers));
+                assert!(!peer.retry_elapsed(current, &peers));
+            })
+            .unwrap();
+        assert_eq!(peers.stats().queued, 1);
+    }
+
+    #[test]
+    fn eviction_scan_does_not_override_pending_retry_on_incoming_failure() {
+        overlap_incoming_failure(false);
+    }
+
+    #[test]
+    fn explicit_reconnect_overrides_pending_retry_on_incoming_failure() {
+        overlap_incoming_failure(true);
+    }
+
+    fn overlap_incoming_failure(explicit: bool) {
+        let peers = make_peer_states();
+        let addr = "127.0.0.1:1234".parse().unwrap();
+        peers.add_if_not_seen(addr).unwrap();
+        let _connection = peers.try_start_dial(addr, || true).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        peers
+            .with_peer_mut(addr, "takeover", |peer| {
+                peer.set_state(PeerState::Dead, &peers);
+                let retry = peer.begin_retry();
+                peer.incoming_connection(Id20::default(), tx, &peers, ConnectionKind::Tcp)
+                    .unwrap();
+                let scan = if explicit {
+                    peers.dead_scans.begin()
+                } else {
+                    peers.deferred_scans.begin()
+                };
+                let pending = Disconnect {
+                    completed_scans: peers.completed_scans(),
+                    ..disconnect(true)
+                };
+                drop(scan);
+                assert_eq!(peer.finish_disconnect(pending, &peers), explicit);
+                assert_eq!(peer.retry_elapsed(retry, &peers), !explicit);
+                assert!(!peer.retry_elapsed(retry, &peers));
+            })
+            .unwrap();
+        assert_eq!(peers.stats().queued, 1);
+    }
+
+    #[test]
+    fn eviction_after_demand_ends_wakes_the_seed_before_its_old_timer() {
+        for overlapping in [false, true] {
+            let peers = make_peer_states();
+            let addr = "127.0.0.1:1234".parse().unwrap();
+            peers.add_if_not_seen(addr).unwrap();
+            let _connection = peers.try_start_dial(addr, || true).unwrap();
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            peers
+                .with_peer_mut(addr, "takeover", |peer| {
+                    peer.set_state(PeerState::Dead, &peers);
+                    let retry = peer.begin_retry();
+                    peer.incoming_connection(Id20::default(), tx, &peers, ConnectionKind::Tcp)
+                        .unwrap();
+                    let pending = disconnect(false);
+                    if overlapping {
+                        drop(peers.deferred_scans.begin());
+                        assert!(peer.finish_disconnect(pending, &peers));
+                    } else {
+                        assert!(!peer.finish_disconnect(pending, &peers));
+                        let _scan = peers.deferred_scans.begin();
+                        assert_eq!(peer.reconnect_not_needed_peer(&peers), Some(addr));
+                    }
+                    assert!(!peer.retry_elapsed(retry, &peers));
+                })
+                .unwrap();
+            assert_eq!(peers.stats().queued, 1);
+            assert!(peers.try_start_dial(addr, || true).is_some());
+        }
+    }
+
+    #[test]
+    fn permit_wait_rechecks_demand_before_connecting() {
+        let peers = make_peer_states();
+        let addr = "127.0.0.1:1234".parse().unwrap();
+        peers.add_if_not_seen(addr).unwrap();
+        assert!(peers.should_dial(addr, || true));
+        assert!(peers.try_start_dial(addr, || false).is_none());
+        assert_eq!(peers.stats().not_needed, 1);
+        let (live, _rx) = add_live_peer(&peers, "127.0.0.1:4321");
+        assert!(peers.try_start_dial(live, || true).is_none());
+        assert_eq!(peers.stats().live, 1);
+    }
+
+    #[test]
+    fn stale_dial_after_permit_wait_skips_a_deferred_peer() {
+        let peers = make_peer_states();
+        let addr = "127.0.0.1:1234".parse().unwrap();
+        peers.add_if_not_seen(addr).unwrap();
+        assert!(peers.should_dial(addr, || true));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        peers
+            .with_peer_mut(addr, "takeover", |peer| {
+                peer.incoming_connection(Id20::default(), tx, &peers, ConnectionKind::Tcp)
+                    .unwrap();
+                assert!(!peer.finish_disconnect(disconnect(false), &peers));
+            })
+            .unwrap();
+        assert!(peers.try_start_dial(addr, || true).is_none());
+        assert_eq!(peers.stats().not_needed, 1);
+    }
+
+    #[test]
+    fn incoming_takeover_preserves_the_first_outgoing_attempt() {
+        for advertised in [false, true] {
+            let peers = make_peer_states();
+            let address = "127.0.0.1:1234";
+            if advertised {
+                assert_eq!(
+                    peers.remember_listener(address.parse().unwrap(), disconnect(true)),
+                    None
+                );
+            }
+            let (addr, _rx) = add_live_peer(&peers, address);
+            assert!(!peers.should_dial(addr, || true));
+            assert_eq!(peers.add_if_not_seen(addr), None);
+            peers
+                .with_peer_mut(addr, "incoming failure", |peer| {
+                    peer.set_state(disconnect(true).next_state(&peers), &peers)
+                })
+                .unwrap();
+            assert_eq!(peers.stats().dead, 1);
+            assert_eq!(
+                peers.add_if_not_seen(addr),
+                Some(addr),
+                "advertised={advertised}"
+            );
+            assert_eq!(peers.add_if_not_seen(addr), None);
+            assert!(peers.should_dial(addr, || true));
+            let _connection = peers.try_start_dial(addr, || true).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_stale_queue_message_preserves_the_incoming_connection() {
+        let peers = make_peer_states();
+        let (addr, _rx) = add_live_peer(&peers, "127.0.0.1:1234");
+        assert!(!peers.should_dial(addr, || false));
+        assert_eq!(peers.stats().live, 1);
+        assert_eq!(peers.stats().not_needed, 0);
+    }
+
+    #[test]
+    fn a_queued_seed_can_be_deferred_and_activated_again() {
+        let peers = make_peer_states();
+        let addr = "127.0.0.1:1234".parse().unwrap();
+        peers.add_if_not_seen(addr).unwrap();
+        assert!(!peers.should_dial(addr, || false));
+        for _ in 0..3 {
+            assert_eq!(peers.add_if_not_seen(addr), None);
+        }
+        assert_eq!(peers.stats().queued, 0);
+        assert_eq!(peers.stats().not_needed, 1);
+        assert_eq!(
+            peers.with_peer_mut(addr, "test", |p| p.reconnect_not_needed_peer(&peers)),
+            Some(Some(addr))
+        );
+        assert!(peers.should_dial(addr, || true));
+        assert_eq!(peers.stats().queued, 1);
+    }
+
+    #[test]
+    fn discovery_can_activate_an_idle_listener_on_an_upload_enabled_torrent() {
+        let peers = PeerStates::new(Default::default(), false);
+        let addr = "127.0.0.1:1234".parse().unwrap();
+        assert_eq!(peers.remember_listener(addr, disconnect(false)), None);
+        assert_eq!(peers.add_if_not_seen(addr), Some(addr));
+        assert_eq!(peers.add_if_not_seen(addr), None);
     }
 
     fn full_bitfield() -> BF {
@@ -379,7 +845,7 @@ mod tests {
     }
 
     fn make_peer_states() -> PeerStates {
-        PeerStates::new(Default::default())
+        PeerStates::new(Default::default(), true)
     }
 
     // Returns the peer handle, keeping the receiving end of the peer channel alive.
@@ -458,7 +924,9 @@ mod tests {
             .unwrap();
         assert_eq!(live_seeders(&peers), (1, 1));
 
-        peers.mark_peer_not_needed(addr).unwrap();
+        peers
+            .with_peer_mut(addr, "test", |peer| peer.set_not_needed(&peers))
+            .unwrap();
         assert_eq!(live_seeders(&peers), (0, 0));
     }
 

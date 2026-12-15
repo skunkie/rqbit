@@ -24,13 +24,13 @@
 //   it may steal chunks/pieces from other peers.
 //
 // ## Peer lifecycle
-// State transitions:
-// - queued (initial state) -> connected
-// - connected -> live
-// - ANY STATE -> dead (on error)
-// - ANY STATE -> not_needed (when we don't need to talk to the peer anymore)
-//
-// When the peer dies, it's rescheduled with exponential backoff.
+// Outgoing peers move from Queued to Connecting to Live. An incoming
+// connection can enter Live directly or take over an idle or queued address.
+// On disconnect, release in-flight work and remove a source-only entry.
+// If the peer advertised a different listener, retain it under its own address.
+// A failed outgoing attempt normally schedules a retry with backoff. A
+// listener learned from an incoming peer can instead stay dormant until
+// discovery or a reconnect scan. Deferred peers wake when demand returns.
 //
 // > NOTE: deadlock notice:
 // > peers and stateLocked are behind 2 different locks.
@@ -273,7 +273,10 @@ impl TorrentStateLive {
         let state = Arc::new(TorrentStateLive {
             shared: paused.shared.clone(),
             metadata: paused.metadata.clone(),
-            peers: PeerStates::new(session_stats.peers.clone()),
+            peers: PeerStates::new(
+                session_stats.peers.clone(),
+                paused.shared.options.disable_upload(),
+            ),
             _locked: RwLock::new(TorrentStateLocked {
                 pieces: Some(PieceTracker::new(paused.chunk_tracker)),
                 file_priorities,
@@ -490,17 +493,16 @@ impl TorrentStateLive {
         Ok(())
     }
 
-    async fn task_manage_incoming_peer(
-        self: Arc<Self>,
-        checked_peer: CheckedIncomingConnection,
+    fn incoming_handler(
+        self: &Arc<Self>,
+        addr: SocketAddr,
         counters: Arc<AtomicPeerCounters>,
         tx: PeerTx,
-        rx: PeerRx,
-        permit: OwnedSemaphorePermit,
-    ) -> crate::Result<()> {
-        let handler = PeerHandler {
-            addr: checked_peer.addr,
+    ) -> PeerHandler {
+        PeerHandler {
+            addr,
             incoming: true,
+            advertised_listener: Mutex::new(None),
             on_bitfield_notify: Default::default(),
             flow_control: Mutex::new(PeerFlowControl::new(self.max_request_window())),
             state: self.clone(),
@@ -509,7 +511,63 @@ impl TorrentStateLive {
             first_message_received: AtomicBool::new(false),
             cancel_token: self.cancellation_token.child_token(),
             client_name_and_version: self.shared.client_name_and_version().to_owned(),
-        };
+        }
+    }
+
+    // Drive the real disconnect and cleanup callbacks separately so an
+    // eviction can finish in between, without relying on socket timing.
+    #[cfg(test)]
+    pub(crate) fn closing_seed_for_test(
+        self: &Arc<Self>,
+        source: SocketAddr,
+        listener: SocketAddr,
+        previously_advertised: bool,
+    ) -> impl FnOnce() -> crate::Result<()> + use<> {
+        if previously_advertised {
+            let failed = peers::Disconnect {
+                completed_scans: self.peers.completed_scans(),
+                needed: true,
+                closing: false,
+            };
+            assert_eq!(self.peers.remember_listener(listener, failed), None);
+            assert_eq!(self.peers.stats().dead, 1);
+        }
+        let (tx, mut rx) = unbounded_channel();
+        let peer = Peer::new_live_for_incoming_connection(
+            source,
+            Id20::default(),
+            tx.clone(),
+            &self.peers,
+            ConnectionKind::Tcp,
+        );
+        let handler = self.incoming_handler(source, peer.stats.counters.clone(), tx);
+        *handler.advertised_listener.lock() = Some(listener);
+        self.peers.states.insert(source, peer);
+        let count = self.lengths.total_pieces() as usize;
+        self.peers
+            .update_bitfield(
+                source,
+                BF::from_boxed_slice(vec![0xff; count.div_ceil(8)].into_boxed_slice()),
+                count,
+            )
+            .unwrap();
+        self.disconnect_all_peers_that_have_full_torrent();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WriterRequest::Disconnect(Ok(())))
+        ));
+        move || handler.on_peer_died(None)
+    }
+
+    async fn task_manage_incoming_peer(
+        self: Arc<Self>,
+        checked_peer: CheckedIncomingConnection,
+        counters: Arc<AtomicPeerCounters>,
+        tx: PeerTx,
+        rx: PeerRx,
+        permit: OwnedSemaphorePermit,
+    ) -> crate::Result<()> {
+        let handler = self.incoming_handler(checked_peer.addr, counters, tx);
         let _token_guard = handler.cancel_token.clone().drop_guard();
         let options = PeerConnectionOptions {
             connect_timeout: self.shared.options.peer_connect_timeout,
@@ -557,7 +615,12 @@ impl TorrentStateLive {
         permit: OwnedSemaphorePermit,
     ) -> crate::Result<()> {
         let state = self;
-        let (rx, tx) = state.peers.mark_peer_connecting(addr)?;
+        let Some((rx, tx)) = state
+            .peers
+            .try_start_dial(addr, || !state.is_finished_and_no_active_streams())
+        else {
+            return Ok(());
+        };
         let counters = state
             .peers
             .with_peer(addr, |p| p.stats.counters.clone())
@@ -566,6 +629,7 @@ impl TorrentStateLive {
         let handler = PeerHandler {
             addr,
             incoming: false,
+            advertised_listener: Mutex::new(None),
             on_bitfield_notify: Default::default(),
             flow_control: Mutex::new(PeerFlowControl::new(state.max_request_window())),
             state: state.clone(),
@@ -651,53 +715,11 @@ impl TorrentStateLive {
                 .activity
                 .queue_depth
                 .fetch_sub(1, Ordering::Relaxed);
-            if state.shared.options.disable_upload() && state.is_finished_and_no_active_streams() {
-                debug!(?addr, "ignoring peer as we are finished");
-                state.peers.mark_peer_not_needed(addr);
-                continue;
-            }
-
-            let session = state
-                .shared
-                .session
-                .upgrade()
-                .ok_or(Error::SessionDestroyed)?;
-
-            if session.ipv4_only && addr.is_ipv6() {
-                atomic_inc(&state.peers.activity.rejected_ipv6);
-                debug!(?addr, "skipping ipv6 peer (ipv4_only=true)");
-                continue;
-            }
-
-            if addr.port() == 0 {
-                atomic_inc(&state.peers.activity.rejected_port_zero);
-                debug!(?addr, "skipping peer with port 0");
-                continue;
-            }
-
-            if session.blocklist.has(addr.ip()) {
-                session
-                    .stats
-                    .counters
-                    .blocked_outgoing
-                    .fetch_add(1, Ordering::Relaxed);
-                atomic_inc(&state.peers.activity.rejected_blocklist);
-                debug!(?addr, "blocked outgoing connection (by the blacklist)");
-                continue;
-            }
-
-            if session
-                .allowlist
-                .as_ref()
-                .is_some_and(|l| !l.has(addr.ip()))
+            if state.peers.disable_upload
+                && !state
+                    .peers
+                    .should_dial(addr, || !state.is_finished_and_no_active_streams())
             {
-                session
-                    .stats
-                    .counters
-                    .blocked_outgoing
-                    .fetch_add(1, Ordering::Relaxed);
-                atomic_inc(&state.peers.activity.rejected_allowlist);
-                debug!(?addr, "blocked outgoing connection (by the allowlist)");
                 continue;
             }
 
@@ -770,7 +792,67 @@ impl TorrentStateLive {
         let _ = self.have_broadcast_tx.send(index);
     }
 
+    fn screened_peer(
+        &self,
+        mut addr: SocketAddr,
+        source: Option<IpAddr>,
+    ) -> crate::Result<Option<SocketAddr>> {
+        let session = self
+            .shared
+            .session
+            .upgrade()
+            .ok_or(Error::SessionDestroyed)?;
+
+        if session.ipv4_only && addr.is_ipv6() {
+            atomic_inc(&self.peers.activity.rejected_ipv6);
+            debug!(?addr, "skipping ipv6 peer (ipv4_only=true)");
+            // BEP 10's IPv6 address can be an alternative to the IPv4
+            // transport. Keep the advertised port and screen the fallback.
+            let Some(IpAddr::V4(ip)) = source else {
+                return Ok(None);
+            };
+            addr.set_ip(IpAddr::V4(ip));
+        }
+
+        if addr.port() == 0 {
+            atomic_inc(&self.peers.activity.rejected_port_zero);
+            debug!(?addr, "skipping peer with port 0");
+            return Ok(None);
+        }
+
+        if session.blocklist.has(addr.ip()) {
+            session
+                .stats
+                .counters
+                .blocked_outgoing
+                .fetch_add(1, Ordering::Relaxed);
+            atomic_inc(&self.peers.activity.rejected_blocklist);
+            debug!(?addr, "blocked outgoing connection (by the blacklist)");
+            return Ok(None);
+        }
+
+        if session
+            .allowlist
+            .as_ref()
+            .is_some_and(|l| !l.has(addr.ip()))
+        {
+            session
+                .stats
+                .counters
+                .blocked_outgoing
+                .fetch_add(1, Ordering::Relaxed);
+            atomic_inc(&self.peers.activity.rejected_allowlist);
+            debug!(?addr, "blocked outgoing connection (by the allowlist)");
+            return Ok(None);
+        }
+
+        Ok(Some(addr))
+    }
+
     pub(crate) fn add_peer_if_not_seen(&self, addr: SocketAddr) -> crate::Result<bool> {
+        if self.screened_peer(addr, None)?.is_none() {
+            return Ok(false);
+        }
         match self.peers.add_if_not_seen(addr) {
             Some(handle) => handle,
             None => return Ok(false),
@@ -973,15 +1055,11 @@ impl TorrentStateLive {
     }
 
     fn disconnect_all_peers_that_have_full_torrent(&self) {
-        for pe in self.peers.states.iter() {
-            if let PeerState::Live(l) = pe.value().get_state()
-                && l.has_full_torrent(self.lengths.total_pieces() as usize)
+        for mut pe in self.peers.states.iter_mut() {
+            if let Some(live) = pe.value_mut().get_live_mut()
+                && live.has_full_torrent(self.lengths.total_pieces() as usize)
             {
-                // The peer stays live until its task ends, and on_peer_died() marks it not
-                // needed then. Marking it now would let reconnect_all_not_needed_peers() queue
-                // it while the connection is still closing, and on_peer_died() would then
-                // find it queued and drop it for good.
-                let _ = l.tx.send(WriterRequest::Disconnect(Ok(())));
+                let _ = live.request_close();
             }
         }
     }
@@ -1044,9 +1122,10 @@ impl TorrentStateLive {
         self.new_pieces_notify.notify_waiters();
     }
 
-    /// Queue every dead outgoing peer now, resetting its backoff. Its
-    /// waiting task then finds it queued and leaves it be.
+    /// Queue every dead outgoing peer now, resetting its backoff and
+    /// invalidating any retry that still owns the destination.
     pub(crate) fn reconnect_dead_peers(&self) {
+        let _scan = self.peers.dead_scans.begin();
         self.peers
             .states
             .iter_mut()
@@ -1057,6 +1136,7 @@ impl TorrentStateLive {
     }
 
     pub(crate) fn reconnect_all_not_needed_peers(&self) {
+        let _scan = self.peers.deferred_scans.begin();
         self.peers
             .states
             .iter_mut()
@@ -1189,6 +1269,7 @@ struct PeerHandler {
 
     addr: SocketAddr,
     incoming: bool,
+    advertised_listener: Mutex<Option<SocketAddr>>,
     tx: PeerTx,
 
     first_message_received: AtomicBool,
@@ -1356,17 +1437,15 @@ impl PeerConnectionHandler for &'_ PeerHandler {
                     .task_send_pex_to_peer(self.addr, self.tx.clone()),
             );
         }
-        // Lets update outgoing Socket address for incoming connection
+        // The TCP source port need not be the peer's listening port.
+        // Keep the latest accepted destination local to this connection.
         if self.incoming
             && let Some(port) = hs.port()
         {
-            let peer_ip = hs.ip_addr().unwrap_or(self.addr.ip());
-            let outgoing_addr = SocketAddr::new(peer_ip, port);
-            self.state
-                .peers
-                .with_peer_mut(self.addr, "update outgoing addr", |peer| {
-                    peer.outgoing_address = Some(outgoing_addr)
-                });
+            let addr = SocketAddr::new(hs.ip_addr().unwrap_or(self.addr.ip()), port);
+            if let Some(addr) = self.state.screened_peer(addr, Some(self.addr.ip()))? {
+                *self.advertised_listener.lock() = Some(addr);
+            }
         }
 
         Ok(())
@@ -1420,10 +1499,14 @@ impl PeerConnectionHandler for &'_ PeerHandler {
 impl PeerHandler {
     fn on_peer_died(self, error: Option<crate::Error>) -> crate::Result<()> {
         let peers = &self.state.peers;
+        // A reconnect scan can pass the listener's shard while we wait for
+        // the source shard or release its pieces under the torrent lock.
+        let completed_scans = peers.completed_scans();
         let handle = self.addr;
-        let mut pe = match peers.states.get_mut(&handle) {
-            Some(peer) => TimedExistence::new(peer, "on_peer_died"),
-            None => {
+        use dashmap::mapref::entry::Entry;
+        let mut pe = match peers.states.entry(handle) {
+            Entry::Occupied(peer) => peer,
+            Entry::Vacant(_) => {
                 warn!(
                     id = self.state.shared.id,
                     info_hash = ?self.state.shared.info_hash,
@@ -1433,8 +1516,9 @@ impl PeerHandler {
                 return Ok(());
             }
         };
-        let prev = pe.value_mut().take_state(peers);
+        let prev = pe.get_mut().take_state(peers);
 
+        let closing = matches!(&prev, PeerState::Live(live) if live.closing);
         match prev {
             PeerState::Connecting(_) => {}
             PeerState::Live(live) => {
@@ -1470,7 +1554,7 @@ impl PeerHandler {
             }
             PeerState::NotNeeded => {
                 // Restore it as std::mem::take() replaced it above.
-                pe.value_mut().set_state(PeerState::NotNeeded, peers);
+                pe.get_mut().set_state(PeerState::NotNeeded, peers);
                 return Ok(());
             }
             s @ PeerState::Queued | s @ PeerState::Dead => {
@@ -1480,50 +1564,68 @@ impl PeerHandler {
                     addr = ?handle,
                     "bug: peer was in a wrong state {s:?}, ignoring it forever"
                 );
-                // Prevent deadlocks.
+                peers.account_removal(&pe.remove());
+                return Ok(());
+            }
+        };
+
+        if error.is_some() {
+            self.counters.errors.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let listener = self.advertised_listener.into_inner();
+        if self.incoming && !pe.get().dialable() && listener.is_none() {
+            peers.account_removal(&pe.remove());
+            return Ok(());
+        }
+
+        // Demand may have returned after we asked the writer to close, even
+        // if the entire eviction scan finished before this callback started.
+        let needed = !self.state.is_finished_and_no_active_streams();
+        if self.incoming || closing || error.is_none() {
+            let disconnect = peers::Disconnect {
+                completed_scans,
+                needed,
+                closing: closing || error.is_none(),
+            };
+            if pe.get().dialable() || listener == Some(handle) {
+                pe.get_mut().confirm_listener();
+                let queue = pe.get_mut().finish_disconnect(disconnect, peers);
                 drop(pe);
-                self.state.peers.drop_peer(handle);
-                return Ok(());
+                if queue {
+                    self.state
+                        .enqueue_peer(handle)
+                        .map_err(|_| Error::TorrentIsNotLive)?;
+                }
+            } else {
+                peers.account_removal(&pe.remove());
             }
-        };
-
-        let _error = match error {
-            Some(e) => e,
-            None => {
-                trace!("peer died without errors, not re-queueing");
-                pe.value_mut().set_state(PeerState::NotNeeded, peers);
-                return Ok(());
+            if let Some(addr) = listener
+                && addr != handle
+                && let Some(dest) = peers.remember_listener(addr, disconnect)
+            {
+                self.state
+                    .enqueue_peer(dest)
+                    .map_err(|_| Error::TorrentIsNotLive)?;
             }
-        };
-
-        self.counters.errors.fetch_add(1, Ordering::Relaxed);
-
-        if self.state.is_finished_and_no_active_streams() {
-            debug!("torrent finished, not re-queueing");
-            pe.value_mut().set_state(PeerState::NotNeeded, peers);
             return Ok(());
         }
 
-        pe.value_mut().set_state(PeerState::Dead, peers);
-
-        if self.incoming {
-            // do not retry incoming peers
-            debug!(
-                peer = handle.to_string(),
-                "incoming peer died, not re-queueing"
-            );
+        if !needed {
+            pe.get_mut().set_state(PeerState::NotNeeded, peers);
             return Ok(());
         }
 
-        let backoff = pe.value_mut().stats.backoff.next();
+        pe.get_mut().set_state(PeerState::Dead, peers);
 
-        // Prevent deadlocks.
-        drop(pe);
+        let backoff = pe.get_mut().stats.backoff.next();
 
         if let Some(dur) = backoff {
             if cfg!(feature = "_disable_reconnect_test") {
                 return Ok(());
             }
+            let retry = pe.get_mut().begin_retry();
+            drop(pe);
             self.state.clone().spawn(
                 debug_span!(
                     parent: self.state.shared.span.clone(),
@@ -1540,25 +1642,7 @@ impl PeerHandler {
                         .state
                         .peers
                         .with_peer_mut(handle, "dead_to_queued", |peer| {
-                            match peer.get_state() {
-                                PeerState::Dead => {
-                                    peer.set_state(PeerState::Queued, &self.state.peers);
-                                    true
-                                }
-                                // Peer reconnected (e.g. via incoming connection) while we were
-                                // waiting. No need to queue - it's already connected or queued.
-                                PeerState::Live(_)
-                                | PeerState::Connecting(_)
-                                | PeerState::Queued => {
-                                    trace!(
-                                        state = peer.get_state().name(),
-                                        "peer is no longer dead, skipping requeue"
-                                    );
-                                    false
-                                }
-                                // Don't need this peer anymore.
-                                PeerState::NotNeeded => false,
-                            }
+                            peer.retry_elapsed(retry, &self.state.peers)
                         })
                         .unwrap_or(false);
                     // A torrent that paused or stopped while we waited has
@@ -1571,7 +1655,7 @@ impl PeerHandler {
             );
         } else {
             debug!("dropping peer, backoff exhausted");
-            self.state.peers.drop_peer(handle);
+            peers.account_removal(&pe.remove());
         };
         Ok(())
     }
@@ -1927,16 +2011,9 @@ impl PeerHandler {
                 if self
                     .state
                     .peers
-                    .is_peer_not_interested_and_has_full_torrent(
-                        self.addr,
-                        self.state.lengths.total_pieces() as usize,
-                    )
+                    .close_idle_seed(self.addr, self.state.lengths.total_pieces() as usize)?
                 {
                     debug!("nothing left to do, neither of us is interested, disconnecting peer");
-                    self.tx
-                        .send(WriterRequest::Disconnect(Ok(())))
-                        .ok()
-                        .ok_or(Error::PeerTaskDead)?;
                     // wait until the receiver gets the message so that it doesn't finish with an error.
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     return Ok(());
