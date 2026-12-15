@@ -317,6 +317,22 @@ impl ManagedTorrent {
         })
     }
 
+    /// Sample a live table without waiting on a busy torrent or shard.
+    pub fn try_peer_table_stats(&self) -> live::peers::PeerTableSample {
+        use live::peers::PeerTableSample;
+        let Some(locked) = self.locked.try_read() else {
+            return PeerTableSample::Busy;
+        };
+        // Borrow through the snapshot so a concurrent pause cannot leave
+        // the profiler responsible for tearing down the last live handle.
+        match &locked.state {
+            ManagedTorrentState::Live(live) => live
+                .peer_table_stats()
+                .map_or(PeerTableSample::Busy, PeerTableSample::Live),
+            _ => PeerTableSample::Inactive,
+        }
+    }
+
     /// Get the live state if the torrent is live.
     pub fn live(&self) -> Option<Arc<TorrentStateLive>> {
         let g = self.locked.read();

@@ -159,6 +159,14 @@ impl Peer {
         for counter in [&counters.session_stats, &counters.stats] {
             counter.incdec(&self.state, &new);
         }
+        if self.outgoing_address.is_none() {
+            if let Some(count) = counters.activity.terminal_count(&self.state) {
+                count.fetch_sub(1, Ordering::Relaxed);
+            }
+            if let Some(count) = counters.activity.terminal_count(&new) {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         if let Some(addr) = self.outgoing_address {
             if matches!(&self.state, PeerState::Live(..)) {
                 counters.live_outgoing_peers.write().remove(&addr);

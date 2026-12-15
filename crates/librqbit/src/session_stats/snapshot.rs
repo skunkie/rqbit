@@ -104,7 +104,43 @@ impl SessionStatsSnapshot {
         m!(gauge, rqbit_peers_dead, self.peers.dead);
         m!(gauge, rqbit_peers_not_needed, self.peers.not_needed);
         m!(gauge, rqbit_peers_queued, self.peers.queued);
-        m!(gauge, rqbit_peers_queued, self.peers.seen);
+        m!(counter, rqbit_peers_seen, self.peers.seen);
         m!(gauge, rqbit_peers_steals, self.peers.steals);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stream_connect::ConnectStatsAtomic;
+
+    #[test]
+    fn prometheus_exports_queued_and_seen_peers_once_each() {
+        let mut stats = SessionStatsSnapshot::from((
+            &SessionStats::new(),
+            ConnectStatsAtomic::default().snapshot(),
+        ));
+        stats.peers.queued = 3;
+        stats.peers.seen = 17;
+        let mut output = String::new();
+        stats.as_prometheus(&mut output);
+
+        for (name, kind, value) in [
+            ("rqbit_peers_queued", "gauge", "3"),
+            ("rqbit_peers_seen", "counter", "17"),
+        ] {
+            let prefix = format!("# TYPE {name} ");
+            let types: Vec<_> = output
+                .lines()
+                .filter_map(|line| line.strip_prefix(&prefix))
+                .collect();
+            assert_eq!(types, [kind], "{name}");
+            let samples: Vec<_> = output
+                .lines()
+                .filter_map(|line| line.split_once(' '))
+                .filter_map(|(metric, sample)| (metric == name).then_some(sample))
+                .collect();
+            assert_eq!(samples, [value], "{name}");
+        }
     }
 }

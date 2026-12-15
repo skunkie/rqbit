@@ -273,12 +273,7 @@ impl TorrentStateLive {
         let state = Arc::new(TorrentStateLive {
             shared: paused.shared.clone(),
             metadata: paused.metadata.clone(),
-            peers: PeerStates {
-                session_stats: session_stats.peers.clone(),
-                stats: Default::default(),
-                states: Default::default(),
-                live_outgoing_peers: Default::default(),
-            },
+            peers: PeerStates::new(session_stats.peers.clone()),
             _locked: RwLock::new(TorrentStateLocked {
                 pieces: Some(PieceTracker::new(paused.chunk_tracker)),
                 file_priorities,
@@ -431,6 +426,7 @@ impl TorrentStateLive {
             }
             Entry::Vacant(vac) => {
                 atomic_inc(&self.peers.stats.seen);
+                atomic_inc(&self.peers.session_stats.seen);
                 let peer = Peer::new_live_for_incoming_connection(
                     *vac.key(),
                     checked_peer.handshake.peer_id,
@@ -630,6 +626,19 @@ impl TorrentStateLive {
         Ok(())
     }
 
+    fn enqueue_peer(
+        &self,
+        addr: SocketAddr,
+    ) -> Result<(), tokio::sync::mpsc::error::SendError<SocketAddr>> {
+        atomic_inc(&self.peers.activity.queue_depth);
+        self.peer_queue_tx.send(addr).inspect_err(|_| {
+            self.peers
+                .activity
+                .queue_depth
+                .fetch_sub(1, Ordering::Relaxed);
+        })
+    }
+
     async fn task_peer_adder(
         self: Arc<Self>,
         mut peer_queue_rx: UnboundedReceiver<SocketAddr>,
@@ -637,6 +646,11 @@ impl TorrentStateLive {
         let state = self;
         loop {
             let addr = peer_queue_rx.recv().await.ok_or(Error::TorrentIsNotLive)?;
+            state
+                .peers
+                .activity
+                .queue_depth
+                .fetch_sub(1, Ordering::Relaxed);
             if state.shared.options.disable_upload() && state.is_finished_and_no_active_streams() {
                 debug!(?addr, "ignoring peer as we are finished");
                 state.peers.mark_peer_not_needed(addr);
@@ -650,11 +664,13 @@ impl TorrentStateLive {
                 .ok_or(Error::SessionDestroyed)?;
 
             if session.ipv4_only && addr.is_ipv6() {
+                atomic_inc(&state.peers.activity.rejected_ipv6);
                 debug!(?addr, "skipping ipv6 peer (ipv4_only=true)");
                 continue;
             }
 
             if addr.port() == 0 {
+                atomic_inc(&state.peers.activity.rejected_port_zero);
                 debug!(?addr, "skipping peer with port 0");
                 continue;
             }
@@ -665,6 +681,7 @@ impl TorrentStateLive {
                     .counters
                     .blocked_outgoing
                     .fetch_add(1, Ordering::Relaxed);
+                atomic_inc(&state.peers.activity.rejected_blocklist);
                 debug!(?addr, "blocked outgoing connection (by the blacklist)");
                 continue;
             }
@@ -679,6 +696,7 @@ impl TorrentStateLive {
                     .counters
                     .blocked_outgoing
                     .fetch_add(1, Ordering::Relaxed);
+                atomic_inc(&state.peers.activity.rejected_allowlist);
                 debug!(?addr, "blocked outgoing connection (by the allowlist)");
                 continue;
             }
@@ -758,11 +776,14 @@ impl TorrentStateLive {
             None => return Ok(false),
         };
 
-        self.peer_queue_tx
-            .send(addr)
+        self.enqueue_peer(addr)
             .ok()
             .ok_or(Error::TorrentIsNotLive)?;
         Ok(true)
+    }
+
+    pub(super) fn peer_table_stats(&self) -> Option<peers::PeerTableStats> {
+        self.peers.try_snapshot()
     }
 
     pub fn stats_snapshot(&self) -> StatsSnapshot {
@@ -1030,7 +1051,7 @@ impl TorrentStateLive {
             .states
             .iter_mut()
             .filter_map(|mut p| p.value_mut().reconnect_dead_peer(&self.peers))
-            .map(|socket_addr| self.peer_queue_tx.send(socket_addr))
+            .map(|socket_addr| self.enqueue_peer(socket_addr))
             .take_while(|r| r.is_ok())
             .last();
     }
@@ -1040,7 +1061,7 @@ impl TorrentStateLive {
             .states
             .iter_mut()
             .filter_map(|mut p| p.value_mut().reconnect_not_needed_peer(&self.peers))
-            .map(|socket_addr| self.peer_queue_tx.send(socket_addr))
+            .map(|socket_addr| self.enqueue_peer(socket_addr))
             .take_while(|r| r.is_ok())
             .last();
     }
@@ -1513,7 +1534,7 @@ impl PeerHandler {
                 format!("[{}][addr={}]wait_for_peer", self.state.shared.id, handle),
                 async move {
                     trace!("waiting to reconnect again");
-                    tokio::time::sleep(dur).await;
+                    self.state.peers.activity.wait_for_retry(dur).await;
                     trace!("finished waiting");
                     let should_requeue = self
                         .state
@@ -1542,7 +1563,7 @@ impl PeerHandler {
                         .unwrap_or(false);
                     // A torrent that paused or stopped while we waited has
                     // closed its peer queue; that ends the wait, no error.
-                    if should_requeue && self.state.peer_queue_tx.send(handle).is_err() {
+                    if should_requeue && self.state.enqueue_peer(handle).is_err() {
                         debug!("the torrent stopped before the peer was queued again");
                     }
                     Ok::<_, Error>(())

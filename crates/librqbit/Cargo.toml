@@ -85,7 +85,7 @@ futures.workspace = true
 url = { workspace = true, features = ["serde"] }
 hex.workspace = true
 backon.workspace = true
-dashmap.workspace = true
+dashmap = { workspace = true, features = ["raw-api"] }
 base64.workspace = true
 serde_with.workspace = true
 tokio-util = { workspace = true, features = ["io", "rt"] }

@@ -98,6 +98,7 @@ pub use session::{
     SUPPORTED_SCHEMES, Session, SessionOptions, SessionPersistenceConfig,
 };
 pub use stream_connect::ConnectionOptions;
+pub use torrent_state::live::peers::{PeerTableSample, PeerTableStats};
 pub use torrent_state::{
     FileStream, ManagedTorrent, ManagedTorrentShared, ManagedTorrentState, TorrentMetadata,
     TorrentStats, TorrentStatsState,

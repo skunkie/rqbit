@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::{collections::HashSet, net::SocketAddr, sync::Arc};
 
 use dashmap::DashMap;
@@ -6,7 +7,7 @@ use parking_lot::RwLock;
 
 use crate::{
     Error,
-    torrent_state::utils::{TimedExistence, atomic_inc},
+    torrent_state::utils::{TimedExistence, atomic_dec, atomic_inc},
     type_aliases::{BF, PeerHandle},
 };
 
@@ -16,7 +17,76 @@ use super::peer::{LivePeerState, Peer, PeerRx, PeerState, PeerTx};
 
 pub mod stats;
 
+/// Result of sampling one registered torrent without waiting for locks.
+#[derive(Debug)]
+pub enum PeerTableSample {
+    Inactive,
+    Busy,
+    Live(PeerTableStats),
+}
+
+/// Per-live-table diagnostics. Gauges can change between reads.
+#[derive(Debug)]
+pub struct PeerTableStats {
+    /// Process-local serial, reset on live table replacement.
+    pub serial: u32,
+    pub entries: usize,
+    pub capacity: usize,
+    pub queued: u32,
+    pub connecting: u32,
+    pub live: u32,
+    pub dead: u32,
+    pub not_needed: u32,
+    pub dead_without_address: u32,
+    pub not_needed_without_address: u32,
+    pub queue_depth: u32,
+    pub retry_waits: u32,
+    pub inserted: u32,
+    pub removed: u32,
+    pub rejected_ipv6: u32,
+    pub rejected_port_zero: u32,
+    pub rejected_blocklist: u32,
+    pub rejected_allowlist: u32,
+}
+
+#[derive(Default)]
+pub(crate) struct Activity {
+    pub dead_without_address: AtomicU32,
+    pub not_needed_without_address: AtomicU32,
+    pub queue_depth: AtomicU32,
+    pub retry_waits: AtomicU32,
+    pub removed: AtomicU32,
+    pub rejected_ipv6: AtomicU32,
+    pub rejected_port_zero: AtomicU32,
+    pub rejected_blocklist: AtomicU32,
+    pub rejected_allowlist: AtomicU32,
+}
+
+impl Activity {
+    pub fn terminal_count(&self, state: &PeerState) -> Option<&AtomicU32> {
+        match state {
+            PeerState::Dead => Some(&self.dead_without_address),
+            PeerState::NotNeeded => Some(&self.not_needed_without_address),
+            _ => None,
+        }
+    }
+
+    pub async fn wait_for_retry(&self, delay: std::time::Duration) {
+        struct Wait<'a>(&'a AtomicU32);
+        impl Drop for Wait<'_> {
+            fn drop(&mut self) {
+                atomic_dec(self.0);
+            }
+        }
+        atomic_inc(&self.retry_waits);
+        let _wait = Wait(&self.retry_waits);
+        tokio::time::sleep(delay).await;
+    }
+}
+
 pub(crate) struct PeerStates {
+    serial: u32,
+    pub activity: Activity,
     pub session_stats: Arc<AggregatePeerStatsAtomic>,
 
     // This keeps track of live addresses we connected to, for PEX.
@@ -34,6 +104,51 @@ impl Drop for PeerStates {
 }
 
 impl PeerStates {
+    pub fn new(session_stats: Arc<AggregatePeerStatsAtomic>) -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        Self {
+            session_stats,
+            serial: NEXT.fetch_add(1, Relaxed),
+            activity: Default::default(),
+            live_outgoing_peers: Default::default(),
+            stats: Default::default(),
+            states: Default::default(),
+        }
+    }
+
+    pub fn try_snapshot(&self) -> Option<PeerTableStats> {
+        // Avoid copying addresses or iterating over every bucket. Never hold
+        // more than one read guard, or block a capture behind a busy shard.
+        let (mut entries, mut capacity) = (0, 0);
+        for shard in self.states.shards() {
+            let table = shard.try_read()?;
+            entries += table.len();
+            capacity += table.capacity();
+        }
+        let s = self.stats();
+        let a = &self.activity;
+        Some(PeerTableStats {
+            serial: self.serial,
+            entries,
+            capacity,
+            queued: s.queued,
+            connecting: s.connecting,
+            live: s.live,
+            dead: s.dead,
+            not_needed: s.not_needed,
+            dead_without_address: a.dead_without_address.load(Relaxed),
+            not_needed_without_address: a.not_needed_without_address.load(Relaxed),
+            queue_depth: a.queue_depth.load(Relaxed),
+            retry_waits: a.retry_waits.load(Relaxed),
+            inserted: s.seen,
+            removed: a.removed.load(Relaxed),
+            rejected_ipv6: a.rejected_ipv6.load(Relaxed),
+            rejected_port_zero: a.rejected_port_zero.load(Relaxed),
+            rejected_blocklist: a.rejected_blocklist.load(Relaxed),
+            rejected_allowlist: a.rejected_allowlist.load(Relaxed),
+        })
+    }
+
     pub fn stats(&self) -> AggregatePeerStats {
         self.stats.snapshot()
     }
@@ -43,7 +158,7 @@ impl PeerStates {
         match self.states.entry(addr) {
             Entry::Occupied(_) => None,
             Entry::Vacant(vac) => {
-                vac.insert(Peer::new_with_outgoing_address(addr));
+                let _entry = vac.insert(Peer::new_with_outgoing_address(addr));
                 atomic_inc(&self.stats.queued);
                 atomic_inc(&self.session_stats.queued);
 
@@ -86,6 +201,12 @@ impl PeerStates {
     pub fn drop_peer(&self, handle: PeerHandle) -> Option<Peer> {
         let p = self.states.remove(&handle).map(|r| r.1)?;
         let s = p.get_state();
+        if p.outgoing_address.is_none()
+            && let Some(count) = self.activity.terminal_count(s)
+        {
+            atomic_dec(count);
+        }
+        atomic_inc(&self.activity.removed);
         self.stats.dec(s);
         self.session_stats.dec(s);
 
@@ -189,6 +310,66 @@ mod tests {
 
     const TOTAL_PIECES: usize = 8;
 
+    #[test]
+    fn diagnostics_skip_busy_shards_and_follow_removal() {
+        let p = make_peer_states();
+        let addr = "127.0.0.1:9999".parse().unwrap();
+        p.add_if_not_seen(addr).unwrap();
+        assert!(p.add_if_not_seen(addr).is_none());
+        let guard = p.states.get_mut(&addr).unwrap();
+        assert!(p.try_snapshot().is_none());
+        drop(guard);
+        let s = p.try_snapshot().unwrap();
+        assert_eq!((s.entries, s.inserted, s.queued), (1, 1, 1));
+        assert!(s.capacity >= s.entries);
+        p.drop_peer(addr).unwrap();
+        let end = p.try_snapshot().unwrap();
+        assert_eq!((end.entries, end.removed, end.queued), (0, 1, 0));
+        assert_eq!(end.serial, s.serial);
+        assert_ne!(make_peer_states().try_snapshot().unwrap().serial, s.serial);
+        assert_eq!(p.session_stats.snapshot().queued, 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_wait_leaves_no_pending_retry() {
+        let activity = Activity::default();
+        let mut future = Box::pin(activity.wait_for_retry(std::time::Duration::from_secs(60)));
+        assert!(futures::poll!(&mut future).is_pending());
+        assert_eq!(activity.retry_waits.load(Relaxed), 1);
+        drop(future);
+        assert_eq!(activity.retry_waits.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn distinguishes_incoming_only_from_dialable_terminal_peers() {
+        let p = make_peer_states();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let addr = "127.0.0.1:1234".parse().unwrap();
+        let mut incoming = Peer::new_live_for_incoming_connection(
+            addr,
+            Id20::new([1; 20]),
+            tx,
+            &p,
+            ConnectionKind::Tcp,
+        );
+        incoming.set_state(PeerState::Dead, &p);
+        p.states.insert(addr, incoming);
+        let other = "127.0.0.1:2345".parse().unwrap();
+        p.add_if_not_seen(other).unwrap();
+        p.with_peer_mut(other, "test", |peer| peer.set_state(PeerState::Dead, &p))
+            .unwrap();
+        let s = p.try_snapshot().unwrap();
+        assert_eq!((s.dead, s.dead_without_address), (2, 1));
+        p.mark_peer_not_needed(addr).unwrap();
+        let s = p.try_snapshot().unwrap();
+        assert_eq!(
+            (s.dead_without_address, s.not_needed_without_address),
+            (0, 1)
+        );
+        p.drop_peer(addr).unwrap();
+        assert_eq!(p.try_snapshot().unwrap().not_needed_without_address, 0);
+    }
+
     fn full_bitfield() -> BF {
         BF::from_boxed_slice(vec![0xffu8; 1].into_boxed_slice())
     }
@@ -198,12 +379,7 @@ mod tests {
     }
 
     fn make_peer_states() -> PeerStates {
-        PeerStates {
-            session_stats: Default::default(),
-            live_outgoing_peers: Default::default(),
-            stats: Default::default(),
-            states: Default::default(),
-        }
+        PeerStates::new(Default::default())
     }
 
     // Returns the peer handle, keeping the receiving end of the peer channel alive.
