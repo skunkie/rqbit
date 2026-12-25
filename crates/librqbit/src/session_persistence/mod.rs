@@ -70,18 +70,29 @@ impl SerializedTorrent {
     }
 }
 
+// Snapshot the user's transition before terminal shutdown pauses live handles.
+pub struct MetadataUpdate {
+    pub id: TorrentId,
+    pub info_hash: Id20,
+    pub is_paused: bool,
+    pub only_files: Option<Vec<usize>>,
+}
+
 // TODO: make this info_hash first, ID-second.
 #[async_trait]
 pub trait SessionPersistenceStore: core::fmt::Debug + Send + Sync + BitVFactory {
     async fn next_id(&self) -> anyhow::Result<TorrentId>;
     async fn store(&self, id: TorrentId, torrent: &ManagedTorrentHandle) -> anyhow::Result<()>;
-    async fn delete(&self, id: TorrentId) -> anyhow::Result<()>;
+    async fn delete(&self, id: TorrentId, info_hash: Id20) -> anyhow::Result<()>;
     async fn get(&self, id: TorrentId) -> anyhow::Result<SerializedTorrent>;
-    async fn update_metadata(
-        &self,
-        id: TorrentId,
-        torrent: &ManagedTorrentHandle,
-    ) -> anyhow::Result<()>;
+    async fn update_metadata(&self, update: MetadataUpdate) -> anyhow::Result<()>;
+    // Stores with separate metadata files can opt into repair after restore.
+    fn needs_repair(&self, _row: &SerializedTorrent) -> bool {
+        false
+    }
+    async fn repair_registration(&self, _torrent: &ManagedTorrentHandle) -> anyhow::Result<()> {
+        Ok(())
+    }
     async fn stream_all(
         &self,
     ) -> anyhow::Result<BoxStream<'_, anyhow::Result<(TorrentId, SerializedTorrent)>>>;

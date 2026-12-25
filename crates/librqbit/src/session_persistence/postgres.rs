@@ -10,7 +10,7 @@ use librqbit_core::{Id20, spawn_utils::spawn};
 use sqlx::{Pool, Postgres};
 use tracing::debug_span;
 
-use super::{SerializedTorrent, SessionPersistenceStore};
+use super::{MetadataUpdate, SerializedTorrent, SessionPersistenceStore};
 
 #[derive(Debug)]
 pub struct PostgresSessionStorage {
@@ -106,8 +106,7 @@ impl SessionPersistenceStore for PostgresSessionStorage {
             .map(|i| i.torrent_bytes.clone())
             .unwrap_or_default();
         let q = "INSERT INTO torrents (id, info_hash, torrent_bytes, trackers, output_folder, only_files, is_paused)
-        VALUES($1, $2, $3, $4, $5, $6, $7)
-        ON CONFLICT(id) DO NOTHING";
+        VALUES($1, $2, $3, $4, $5, $6, $7)";
         sqlx::query(q)
             .bind::<i32>(id.try_into()?)
             .bind(&torrent.info_hash().0[..])
@@ -141,9 +140,10 @@ impl SessionPersistenceStore for PostgresSessionStorage {
         Ok(())
     }
 
-    async fn delete(&self, id: TorrentId) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM torrents WHERE id = $1")
+    async fn delete(&self, id: TorrentId, info_hash: Id20) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM torrents WHERE id = $1 AND info_hash = $2")
             .bind::<i32>(id.try_into()?)
+            .bind(&info_hash.0[..])
             .execute(&self.pool)
             .await
             .context("error executing DELETE FROM torrents")?;
@@ -161,22 +161,27 @@ impl SessionPersistenceStore for PostgresSessionStorage {
             .map(|(_, st)| st)
     }
 
-    async fn update_metadata(
-        &self,
-        id: TorrentId,
-        torrent: &ManagedTorrentHandle,
-    ) -> anyhow::Result<()> {
-        sqlx::query("UPDATE torrents SET only_files = $1, is_paused = $2 WHERE id = $3")
-            .bind(torrent.only_files().map(|v| {
-                v.into_iter()
-                    .filter_map(|f| f.try_into().ok())
-                    .collect::<Vec<i32>>()
-            }))
-            .bind(torrent.is_paused())
-            .bind::<i32>(id.try_into()?)
-            .execute(&self.pool)
-            .await
-            .context("error executing UPDATE torrents")?;
+    async fn update_metadata(&self, update: MetadataUpdate) -> anyhow::Result<()> {
+        let files = update
+            .only_files
+            .map(|files| {
+                files
+                    .into_iter()
+                    .map(i32::try_from)
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?;
+        let result = sqlx::query(
+            "UPDATE torrents SET only_files = $1, is_paused = $2 WHERE id = $3 AND info_hash = $4",
+        )
+        .bind(files)
+        .bind(update.is_paused)
+        .bind::<i32>(update.id.try_into()?)
+        .bind(&update.info_hash.0[..])
+        .execute(&self.pool)
+        .await
+        .context("error executing UPDATE torrents")?;
+        anyhow::ensure!(result.rows_affected() == 1, "torrent changed owner");
         Ok(())
     }
 
@@ -346,6 +351,32 @@ impl BitVFactory for PostgresSessionStorage {
                 );
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn restoring_postgres_rows_skips_json_repairs() -> anyhow::Result<()> {
+        let store = PostgresSessionStorage {
+            pool: Pool::connect_lazy_with(sqlx::postgres::PgConnectOptions::new()),
+        };
+        let (_, row) = TorrentsTableRecord {
+            id: 1,
+            info_hash: vec![7; 20],
+            torrent_bytes: vec![1],
+            trackers: Vec::new(),
+            output_folder: "fixture".into(),
+            only_files: None,
+            is_paused: true,
+        }
+        .into_serialized_torrent()
+        .context("missing row")?;
+        assert!(!store.needs_repair(&row));
+        store.pool.close().await;
         Ok(())
     }
 }

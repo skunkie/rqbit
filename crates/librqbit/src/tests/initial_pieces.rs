@@ -51,11 +51,25 @@ async fn checked_bytes(
     folder: &Path,
     initial_pieces: Option<Vec<u8>>,
 ) -> anyhow::Result<u64> {
+    let cache = TempDir::new()?;
+    let hash = librqbit_core::torrent_metainfo::torrent_from_bytes(&fixture.torrent)
+        .unwrap()
+        .info_hash;
+    if initial_pieces.is_some() {
+        tokio::fs::write(
+            cache.path().join(format!("{hash:?}.bitv")),
+            claiming(0, false),
+        )
+        .await?;
+    }
     let session = Session::new_with_opts(
         folder.into(),
         SessionOptions {
             dht: None,
-            persistence: None,
+            persistence: Some(crate::SessionPersistenceConfig::Json {
+                folder: Some(cache.path().to_owned()),
+            }),
+            fastresume: true,
             disable_local_service_discovery: true,
             listen: None,
             ..Default::default()

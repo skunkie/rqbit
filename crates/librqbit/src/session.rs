@@ -25,7 +25,9 @@ use crate::{
     merge_streams::merge_streams,
     peer_connection::PeerConnectionOptions,
     read_buf::ReadBuf,
-    session_persistence::{SessionPersistenceStore, json::JsonSessionPersistenceStore},
+    session_persistence::{
+        MetadataUpdate, SessionPersistenceStore, json::JsonSessionPersistenceStore,
+    },
     session_stats::SessionStats,
     spawn_utils::BlockingSpawner,
     storage::{
@@ -112,12 +114,40 @@ fn supported_tracker(url: &url::Url) -> bool {
 
 #[derive(Default)]
 pub struct SessionDatabase {
+    // Reserve identities without exposing unstarted handles to lookup or duplicate adds.
+    pending: HashMap<TorrentId, Id20>,
     torrents: HashMap<TorrentId, ManagedTorrentHandle>,
 }
 
 impl SessionDatabase {
     fn add_torrent(&mut self, torrent: ManagedTorrentHandle, id: TorrentId) {
         self.torrents.insert(id, torrent);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Registration {
+    Create,
+    Restore(Id20),
+}
+
+// Admission is synchronous. The token bridges the gap between the stop
+// check and spawning the worker. Only a result ever returns to the waiter.
+struct PersistenceCommit {
+    token: tokio_util::task::task_tracker::TaskTrackerToken,
+    store: Arc<dyn SessionPersistenceStore>,
+}
+
+impl PersistenceCommit {
+    fn spawn<T: Send + 'static, F: Future<Output = anyhow::Result<T>> + Send + 'static>(
+        self,
+        work: impl FnOnce(Arc<dyn SessionPersistenceStore>) -> F + Send + 'static,
+    ) -> tokio::task::JoinHandle<anyhow::Result<T>> {
+        let tasks = self.token.task_tracker().clone();
+        tasks.spawn(tracked(tasks.clone(), async move {
+            let _token = self.token;
+            work(self.store).await
+        }))
     }
 }
 
@@ -341,7 +371,7 @@ pub struct AddTorrentOptions {
     #[serde(default)]
     pub ratelimits: LimitsConfig,
 
-    /// Initial peers to start of with.
+    /// Initial peers to start with.
     pub initial_peers: Option<Vec<SocketAddr>>,
 
     /// Max concurrent connected peers.
@@ -389,6 +419,9 @@ pub struct ListOnlyResponse {
 pub enum AddTorrentResponse {
     AlreadyManaged(TorrentId, ManagedTorrentHandle),
     ListOnly(ListOnlyResponse),
+    /// The session accepted the registration. With persistence enabled, a new
+    /// registration has committed to the store. Initialization can still fail
+    /// or be interrupted by shutdown. See [`ManagedTorrent::wait_until_initialized`].
     Added(TorrentId, ManagedTorrentHandle),
 }
 
@@ -460,7 +493,7 @@ impl<'a> AddTorrent<'a> {
 }
 
 pub enum SessionPersistenceConfig {
-    /// The filename for persistence. By default uses an OS-specific folder.
+    /// Store the JSON snapshot and sidecar files in this folder or the OS-specific default.
     Json { folder: Option<PathBuf> },
     #[cfg(feature = "postgres")]
     Postgres { connection_string: String },
@@ -510,11 +543,12 @@ pub struct SessionOptions {
     /// Disable tracker communication
     pub disable_trackers: bool,
 
-    /// Enable fastresume, to restore state quickly after restart.
+    /// Use saved bitfields to speed up restarts. Requires session persistence.
     pub fastresume: bool,
 
-    /// Turn on to dump session contents into a file periodically, so that on next start
-    /// all remembered torrents will continue where they left off.
+    /// Restore registrations at startup and save changes as they occur.
+    /// The JSON backend writes snapshots. PostgreSQL updates individual rows.
+    /// Disabled by default.
     pub persistence: Option<SessionPersistenceConfig>,
 
     /// The peer ID to use. If not specified, a random one will be generated.
@@ -522,7 +556,7 @@ pub struct SessionOptions {
 
     /// Options for listening on TCP and/or uTP for incoming connections.
     pub listen: Option<ListenerOptions>,
-    /// Options for connecting to peers (for outgiong connections).
+    /// Options for connecting to peers (for outgoing connections).
     pub connect: Option<ConnectionOptions>,
 
     pub default_storage_factory: Option<BoxStorageFactory>,
@@ -649,7 +683,7 @@ struct InternalAddResult {
 impl Session {
     /// Create a new session with default options.
     /// The passed in folder will be used as a default unless overridden per torrent.
-    /// It will run a DHT server/client, a TCP listener and .
+    /// DHT is enabled by default. Incoming peer connections require an explicit listener.
     #[inline(never)]
     pub fn new(default_output_folder: PathBuf) -> BoxFuture<'static, anyhow::Result<Arc<Self>>> {
         Self::new_with_opts(default_output_folder, SessionOptions::default())
@@ -894,9 +928,8 @@ impl Session {
                 connector: stream_connector,
                 root_span: opts.root_span,
                 stats: Arc::new(SessionStats::new()),
-                concurrent_initialize_semaphore: Arc::new(tokio::sync::Semaphore::new(
-                    opts.concurrent_init_limit.unwrap_or(3),
-                )),
+                // Restored checks cannot mutate storage until startup succeeds.
+                concurrent_initialize_semaphore: Arc::new(tokio::sync::Semaphore::new(0)),
                 udp_tracker_client,
                 ratelimits: Limits::new(opts.ratelimits),
                 ipv4_only: opts.ipv4_only,
@@ -959,6 +992,8 @@ impl Session {
             if let Some(persistence) = session.persistence.as_ref() {
                 info!("will use {persistence:?} for session persistence");
 
+                let mut repairs = Vec::new();
+                let mut persisted = Vec::new();
                 let mut ps = persistence.stream_all().await?;
                 let mut added_all = false;
                 let mut futs = FuturesUnordered::new();
@@ -979,6 +1014,9 @@ impl Session {
                                 Some(st) => {
                                     let (id, st) = st?;
                                     let span = add_torrent_span(st.info_hash());
+                                    let expected = *st.info_hash();
+                                    persisted.push((id, expected));
+                                    let repair = persistence.needs_repair(&st);
                                     let (add_torrent, mut opts) = match st.into_add_torrent() {
                                         Ok(add) => add,
                                         Err(e) => {
@@ -987,7 +1025,10 @@ impl Session {
                                         }
                                     };
                                     opts.preferred_id = Some(id);
-                                    let fut = session.add_torrent(add_torrent, Some(opts));
+                                    if repair {
+                                        repairs.push(id);
+                                    }
+                                    let fut = session.register(add_torrent, Some(opts), Registration::Restore(expected));
                                     let fut = fut.instrument(span);
                                     futs.push(fut);
                                 },
@@ -996,10 +1037,36 @@ impl Session {
                         }
                     };
                 }
+                #[cfg(test)]
+                if let Ok(barrier) = crate::session_persistence::json::STORE_BARRIER.try_with(Clone::clone)
+                    && barrier.point == Some(crate::session_persistence::json::StorePoint::Restore)
+                {
+                    barrier.entered.notify_one();
+                    barrier.release.cancelled().await;
+                }
+                // Unrestorable rows still own both identities. A later add
+                // must not overwrite their metadata or create a second row
+                // sharing a sidecar. Retry restore on the next session open.
+                {
+                    let mut db = session.db.write();
+                    for (id, hash) in persisted {
+                        if !db.torrents.contains_key(&id) {
+                            db.pending.insert(id, hash);
+                        }
+                    }
+                }
+                // No await or fallible construction after this point. A
+                // canceled constructor cannot leave detached repair writes.
+                for id in repairs {
+                    if let Some(handle) = session.get(TorrentIdOrHash::Id(id)) {
+                        session.repair_registration(handle);
+                    }
+                }
             }
 
             session.start_speed_estimator_updater();
             startup.disarm();
+            session.concurrent_initialize_semaphore.add_permits(opts.concurrent_init_limit.unwrap_or(3));
 
             Ok(session)
         })
@@ -1233,7 +1300,8 @@ impl Session {
                 }
             });
         }
-        // Join canceled workers and final bitfield writes.
+        // Join canceled workers as well as admitted persistence operations
+        // and final bitfield writes that run to completion after cancellation.
         self.tasks.close();
         self.tasks.wait().await;
     }
@@ -1252,6 +1320,15 @@ impl Session {
         self: &'a Arc<Self>,
         add: AddTorrent<'a>,
         opts: Option<AddTorrentOptions>,
+    ) -> BoxFuture<'a, anyhow::Result<AddTorrentResponse>> {
+        self.register(add, opts, Registration::Create)
+    }
+
+    fn register<'a>(
+        self: &'a Arc<Self>,
+        add: AddTorrent<'a>,
+        opts: Option<AddTorrentOptions>,
+        registration: Registration,
     ) -> BoxFuture<'a, anyhow::Result<AddTorrentResponse>> {
         let fut = async move {
             self.ensure_running()?;
@@ -1329,7 +1406,7 @@ impl Session {
                 }
             };
 
-            self.add_torrent_internal(add_res, opts).await
+            self.add_torrent_internal(add_res, opts, registration).await
         };
         // Retrieving metadata and starting the torrent spawn tasks from the
         // caller's task; the scope tracks them.
@@ -1385,6 +1462,7 @@ impl Session {
         self: &Arc<Self>,
         add_res: InternalAddResult,
         mut opts: AddTorrentOptions,
+        registration: Registration,
     ) -> anyhow::Result<AddTorrentResponse> {
         let InternalAddResult {
             info_hash,
@@ -1392,6 +1470,13 @@ impl Session {
             trackers,
             name,
         } = add_res;
+
+        if let Registration::Restore(expected) = registration {
+            anyhow::ensure!(
+                info_hash == expected,
+                "stored metainfo does not match the registered info hash"
+            );
+        }
 
         let start_immediately = !opts.paused && !opts.list_only;
         let make_peer_rx = |trackers, privacy| {
@@ -1542,9 +1627,13 @@ impl Session {
         // held by this function while persistence finishes.
         let lifecycle = Arc::new(tokio::sync::Mutex::new(()));
         let _initial_start = lifecycle.clone().lock_owned().await;
-        let (managed_torrent, metadata) = {
+        let (managed_torrent, metadata, reservation) = {
             let mut g = self.db.write();
             self.ensure_running()?;
+            anyhow::ensure!(
+                !g.pending.contains_key(&id) && !g.pending.values().any(|hash| *hash == info_hash),
+                "torrent identity is reserved"
+            );
             if let Some(handle) = g.torrents.values().find(|t| t.info_hash() == info_hash) {
                 handle.ensure_not_deleting()?;
                 return Ok(AddTorrentResponse::AlreadyManaged(
@@ -1625,28 +1714,60 @@ impl Session {
                 invalidations: Default::default(),
             });
 
-            g.add_torrent(handle.clone(), id);
-            (handle, metadata)
+            let reservation = if registration == Registration::Create {
+                self.admit_commit()?
+            } else {
+                None
+            };
+            if reservation.is_some() {
+                g.pending.insert(id, info_hash);
+            } else {
+                g.add_torrent(handle.clone(), id);
+            }
+            (handle, metadata, reservation)
         };
 
-        if let Some(p) = self.persistence.as_ref()
-            && let Err(e) = p.store(id, &managed_torrent).await
-        {
-            self.db.write().torrents.remove(&id);
-            return Err(e);
-        }
+        let start = move |managed_torrent: ManagedTorrentHandle| {
+            let _guards = (_initial_start, _permit);
+            let _e = managed_torrent.shared.span.clone().entered();
+            managed_torrent
+                .start(peer_rx, opts.paused)
+                .context("error starting torrent")?;
+            if let Some(name) = metadata.info.name() {
+                info!(?name, "added torrent");
+            }
+            Ok(AddTorrentResponse::Added(id, managed_torrent))
+        };
+        let Some(reservation) = reservation else {
+            return start(managed_torrent);
+        };
+        // A disconnected caller drops only its waiter. Finish the durable
+        // operation and publication together, including a failed store.
+        let session = self.clone();
 
-        let _e = managed_torrent.shared.span.clone().entered();
-
-        managed_torrent
-            .start(peer_rx, opts.paused)
-            .context("error starting torrent")?;
-
-        if let Some(name) = metadata.info.name() {
-            info!(?name, "added torrent");
-        }
-
-        Ok(AddTorrentResponse::Added(id, managed_torrent))
+        reservation
+            .spawn(move |store| async move {
+                let result = store.store(id, &managed_torrent).await;
+                {
+                    let mut db = session.db.write();
+                    db.pending.remove(&id);
+                    result?;
+                    if !session.cancellation_token.is_cancelled() {
+                        db.add_torrent(managed_torrent.clone(), id);
+                    }
+                }
+                // The durable row is the commit point. A racing stop may
+                // prevent initialization, but cannot turn success into failure.
+                match start(managed_torrent.clone()) {
+                    Ok(added) => Ok(added),
+                    Err(error) => {
+                        managed_torrent.locked.write().state = ManagedTorrentState::Error(error);
+                        managed_torrent.state_change_notify.notify_waiters();
+                        Ok(AddTorrentResponse::Added(id, managed_torrent))
+                    }
+                }
+            })
+            .await?
     }
 
     pub fn get(&self, id: TorrentIdOrHash) -> Option<ManagedTorrentHandle> {
@@ -1662,10 +1783,14 @@ impl Session {
         }
     }
 
+    /// Once admitted, the session continues a persistent deletion even if
+    /// the caller stops waiting. A store failure leaves the registration
+    /// pending deletion for retry. Requested file cleanup is best effort:
+    /// failures removing individual files or directories are logged.
     pub async fn delete(&self, id: TorrentIdOrHash, delete_files: bool) -> anyhow::Result<()> {
         let removed = self.get(id).context("no such torrent in db")?;
         let id = removed.id();
-        let _lifecycle = removed.lifecycle.clone().lock_owned().await;
+        let lifecycle = removed.lifecycle.clone().lock_owned().await;
         self.ensure_registered(&removed)?;
         // Keep both the ID and hash reserved through all cancellation
         // points. A retry can join the drain on the same registration.
@@ -1677,14 +1802,27 @@ impl Session {
         // observing pause. Keep both identities reserved until it exits.
         removed.checks.close();
         removed.checks.wait().await;
-        if let Some(p) = self.persistence.as_ref() {
-            self.ensure_running()?;
+        if let Some(commit) = self.admit_commit()? {
+            let session = removed
+                .shared
+                .session
+                .upgrade()
+                .context("session dropped")?;
             removed.deletion_pending.store(true, Ordering::Release);
             removed.state_change_notify.notify_waiters();
-            p.delete(id)
-                .await
-                .context("deleting torrent from persistence database")?;
-            return self.finish_delete(removed, delete_files);
+            return commit
+                .spawn(move |store| async move {
+                    let _lifecycle = lifecycle;
+                    store
+                        .delete(id, removed.info_hash())
+                        .await
+                        .context("deleting torrent from persistence database")?;
+                    tokio::task::spawn_blocking(move || {
+                        session.finish_delete(removed, delete_files)
+                    })
+                    .await?
+                })
+                .await?;
         }
         let _cleanup = self.tasks.token();
         self.ensure_running()?;
@@ -1935,12 +2073,62 @@ impl Session {
         )
     }
 
-    async fn try_update_persistence_metadata(&self, handle: &ManagedTorrentHandle) {
-        if let Some(p) = self.persistence.as_ref()
-            && let Err(e) = p.update_metadata(handle.id(), handle).await
-        {
-            warn!(storage=?p, error=?e, "error updating metadata")
-        }
+    fn admit_commit(&self) -> anyhow::Result<Option<PersistenceCommit>> {
+        let commit = self.persistence.as_ref().map(|store| PersistenceCommit {
+            token: self.tasks.token(),
+            store: store.clone(),
+        });
+        self.ensure_running()?;
+        Ok(commit)
+    }
+
+    // Run only for a missing sidecar or an unverified legacy tracker list.
+    fn repair_registration(&self, handle: ManagedTorrentHandle) {
+        let Ok(Some(commit)) = self.admit_commit() else {
+            return;
+        };
+        let Ok(guard) = handle.lifecycle.clone().try_lock_owned() else {
+            return;
+        };
+        commit.spawn(move |store| async move {
+            let _guard = guard;
+            if let Err(error) = store.repair_registration(&handle).await {
+                warn!(?error, "error repairing torrent metadata");
+            }
+            Ok(())
+        });
+    }
+
+    async fn finish_update(
+        &self,
+        commit: Option<PersistenceCommit>,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        handle: &ManagedTorrentHandle,
+        paused: bool,
+    ) -> anyhow::Result<()> {
+        let Some(commit) = commit else {
+            return self.ensure_running();
+        };
+        let update = MetadataUpdate {
+            id: handle.id(),
+            info_hash: handle.info_hash(),
+            is_paused: paused,
+            only_files: handle.only_files(),
+        };
+        commit
+            .spawn(move |store| async move {
+                let _guard = guard;
+                // The runtime change has already taken effect. Reporting a
+                // failed resume here would invite a retry on a live torrent.
+                if let Err(error) = store.update_metadata(update).await {
+                    warn!(
+                        ?error,
+                        "runtime change applied but session metadata was not saved"
+                    );
+                }
+                Ok(())
+            })
+            .await?
     }
 
     #[cfg(feature = "disable-upload")]
@@ -1962,53 +2150,55 @@ impl Session {
         Ok(())
     }
 
-    async fn lock_for_update<'a>(
+    async fn lock_for_update(
         &self,
-        handle: &'a ManagedTorrentHandle,
-    ) -> anyhow::Result<tokio::sync::MutexGuard<'a, ()>> {
-        let guard = handle.lifecycle.lock().await;
+        handle: &ManagedTorrentHandle,
+    ) -> anyhow::Result<tokio::sync::OwnedMutexGuard<()>> {
+        let guard = handle.lifecycle.clone().lock_owned().await;
         self.ensure_registered(handle)?;
         handle.ensure_not_deleting()?;
         Ok(guard)
     }
 
+    /// Pause this torrent.
+    /// Success reflects the runtime state. A subsequent failure to save
+    /// session metadata is logged and does not roll back the change.
     pub async fn pause(&self, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
-        let _lifecycle = self.lock_for_update(handle).await?;
-        self.ensure_running()?;
-        // Ordinary pause may interrupt a blocking piece hash. The
-        // caller can release it before restart joins the old workers.
+        let guard = self.lock_for_update(handle).await?;
+        let commit = self.admit_commit()?;
         handle.begin_pause()?;
-        self.ensure_running()?;
-        self.try_update_persistence_metadata(handle).await;
-        Ok(())
+        self.finish_update(commit, guard, handle, true).await
     }
 
+    /// Resume this torrent.
+    /// Success reflects the runtime state. A subsequent failure to save
+    /// session metadata is logged and does not roll back the change.
     pub async fn unpause(self: &Arc<Self>, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
-        let _lifecycle = self.lock_for_update(handle).await?;
+        let guard = self.lock_for_update(handle).await?;
         handle.prepare_restart().await;
-        self.ensure_running()?;
-        // Starting spawns the torrent's tasks from the caller's task.
+        let commit = self.admit_commit()?;
         tracked(self.tasks.clone(), async {
             let peer_rx = self.make_peer_rx_managed_torrent(handle, true);
             handle.start(peer_rx, false)?;
-            self.ensure_running()?;
-            self.try_update_persistence_metadata(handle).await;
-            Ok(())
+            self.finish_update(commit, guard, handle, false).await
         })
         .await
     }
 
+    /// Change the set of file indices selected for download.
+    /// Success reflects the runtime state. A subsequent failure to save
+    /// session metadata is logged and does not roll back the change.
     pub async fn update_only_files(
         self: &Arc<Self>,
         handle: &ManagedTorrentHandle,
         only_files: &HashSet<usize>,
     ) -> anyhow::Result<()> {
-        let _lifecycle = self.lock_for_update(handle).await?;
-        self.ensure_running()?;
+        let guard = self.lock_for_update(handle).await?;
+        // Capture intent before admission checks for a racing terminal pause.
+        let paused = handle.is_paused();
+        let commit = self.admit_commit()?;
         handle.update_only_files(only_files)?;
-        self.ensure_running()?;
-        self.try_update_persistence_metadata(handle).await;
-        Ok(())
+        self.finish_update(commit, guard, handle, paused).await
     }
 
     pub fn listen_addr(&self) -> Option<SocketAddr> {

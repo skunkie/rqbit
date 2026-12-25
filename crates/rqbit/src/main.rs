@@ -303,7 +303,7 @@ struct ServerStartOptions {
 
     #[arg(
         long = "disable-persistence",
-        help = "Disable server persistence. It will not read or write its state to disk.",
+        help = "Disable session persistence and fast resume. DHT persistence is configured separately.",
         env = "RQBIT_SESSION_PERSISTENCE_DISABLE"
     )]
     /// Disable session persistence.
@@ -317,7 +317,8 @@ struct ServerStartOptions {
     )]
     persistence_location: Option<String>,
 
-    /// [Experimental] if set, will try to resume quickly after restart and skip checksumming.
+    /// [Experimental] Speed up restarts by verifying a sample of downloaded pieces.
+    /// Requires session persistence. If validation fails, recheck the entire torrent.
     #[arg(long = "fastresume", env = "RQBIT_FASTRESUME")]
     fastresume: bool,
 

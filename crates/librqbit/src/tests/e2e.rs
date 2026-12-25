@@ -380,6 +380,7 @@ async fn _test_e2e_download(mode: ListenerMode, drop_checks: &DropChecks) {
 
 mod local {
     mod lifecycle;
+    mod persistence;
     mod tracker_privacy;
 
     use std::{
@@ -410,8 +411,9 @@ mod local {
     use url::Url;
 
     use crate::{
-        AddTorrent, AddTorrentOptions, Session, SessionOptions, api::TorrentIdOrHash,
-        read_buf::ReadBuf, torrent_from_bytes, type_aliases::BoxAsyncReadVectored,
+        AddTorrent, AddTorrentOptions, Session, SessionOptions, SessionPersistenceConfig,
+        api::TorrentIdOrHash, read_buf::ReadBuf, torrent_from_bytes,
+        type_aliases::BoxAsyncReadVectored,
     };
 
     const TIMEOUT: Duration = Duration::from_secs(5);

@@ -223,8 +223,9 @@ Might be useful e.g. if rqbit upload consumes all your upload bandwidth and inte
             label="Enable fast resume (experimental)"
             name="persistence.fastresume"
             checked={config.persistence.fastresume}
+            disabled={config.persistence.disable}
             onChange={handleToggleChange}
-            help="If enabled, restarting will not rehash torrents, and thus will be faster. You should not modify the downloaded files in any way if you use that."
+            help="Fast resume requires session persistence. To speed up restarts, rqbit checks a sample of downloaded pieces. If validation fails, it rechecks the entire torrent. Avoid modifying downloaded files because sampling can miss changes."
           />
           <RateLimitsTab
             downloadBps={config.ratelimits.download_bps}

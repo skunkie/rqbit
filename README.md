@@ -191,7 +191,7 @@ Use a regex here to select files by their names.
 - UPNP port forwarding to your router
 - UPNP Media Server
 - mDNS advertising
-- Fastresume (no rehashing)
+- Fastresume with sampled verification and a full recheck if validation fails
 - Download / upload rate limiting
 - Prometheus metrics at ```/metrics``` and ```/torrents/<id_or_infohash>/peer_stats/prometheus```
 

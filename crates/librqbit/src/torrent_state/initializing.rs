@@ -248,7 +248,7 @@ impl TorrentStateInitializing {
                     .await
                     .context("error storing the initial bitfield")?,
             )
-        } else if self.previously_errored {
+        } else if self.previously_errored || self.shared.options.initial_pieces.is_some() {
             if let Err(e) = bitv_factory.clear(id).await {
                 warn!(id=?self.shared.id, info_hash = ?self.shared.info_hash, error=?e, "error clearing bitfield");
             }
