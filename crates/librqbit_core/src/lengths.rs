@@ -610,7 +610,7 @@ mod tests {
                 assert_eq!(
                     &$l.iter_pieces_within_offset($offset, $len)
                         .collect::<Vec<_>>()[..],
-                    $expected
+                    e
                 );
             };
         }

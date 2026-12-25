@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{fs::File, path::PathBuf};
 
 use anyhow::Context;
 use bitvec::{boxed::BitBox, order::Msb0, slice::BitSlice, vec::BitVec};
@@ -12,6 +12,9 @@ pub trait BitV: Send + Sync {
     fn into_dyn(self) -> Box<dyn BitV>;
     fn as_bytes(&self) -> &[u8];
     fn flush(&mut self, flush_async: bool) -> anyhow::Result<()>;
+    /// Release any background writer after the last snapshot, even if a
+    /// caller retains the paused torrent beyond session shutdown.
+    fn finish(&mut self) {}
 }
 
 pub type BoxBitV = Box<dyn BitV>;
@@ -20,22 +23,30 @@ struct DiskFlushRequest {
     snapshot: BitBox<u8, Msb0>,
 }
 
+fn write_or_invalidate(
+    file: &File,
+    write: impl FnOnce(&File) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    if let Err(error) = write(file) {
+        // A delete or recheck may have replaced the path while this write
+        // was pending. Invalidate only our open file. A zero-length bitfield
+        // fails fastresume validation and forces a full check.
+        if let Err(e) = file.set_len(0) {
+            tracing::error!("error invalidating bitfield after a failed write: {e:#}");
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 pub struct DiskBackedBitV {
     bv: BitBox<u8, Msb0>,
-    flush_tx: tokio::sync::mpsc::UnboundedSender<DiskFlushRequest>,
+    flush_tx: Option<tokio::sync::mpsc::UnboundedSender<DiskFlushRequest>>,
 }
 
 impl Drop for DiskBackedBitV {
     fn drop(&mut self) {
-        if self
-            .flush_tx
-            .send(DiskFlushRequest {
-                snapshot: self.bv.clone(),
-            })
-            .is_err()
-        {
-            tracing::warn!("error flushing bitv on drop: flusher task is dead")
-        }
+        self.finish();
     }
 }
 
@@ -76,14 +87,13 @@ impl DiskBackedBitV {
 
                     if let Err(e) = spawner
                         .block_in_place_with_semaphore(|| {
-                            file.pwrite_all(0, req.snapshot.as_raw_slice())
+                            write_or_invalidate(&file, |file| {
+                                file.pwrite_all(0, req.snapshot.as_raw_slice())
+                            })
                         })
                         .await
                     {
                         tracing::error!(?filename, "error writing to bitv: {e:#}");
-                        if let Err(e) = tokio::fs::remove_file(&filename).await {
-                            tracing::error!(?filename, "error removing bitv: {e:#}");
-                        }
                         break;
                     }
 
@@ -98,7 +108,10 @@ impl DiskBackedBitV {
                 Ok::<_, anyhow::Error>(())
             },
         );
-        Ok(Self { bv, flush_tx: tx })
+        Ok(Self {
+            bv,
+            flush_tx: Some(tx),
+        })
     }
 }
 
@@ -142,7 +155,23 @@ impl BitV for DiskBackedBitV {
         let req = DiskFlushRequest {
             snapshot: self.bv.clone(),
         };
-        self.flush_tx.send(req).context("flusher task is dead")
+        self.flush_tx
+            .as_ref()
+            .context("bitfield writer closed")?
+            .send(req)
+            .context("flusher task is dead")
+    }
+
+    fn finish(&mut self) {
+        if let Some(tx) = self.flush_tx.take()
+            && tx
+                .send(DiskFlushRequest {
+                    snapshot: self.bv.clone(),
+                })
+                .is_err()
+        {
+            tracing::warn!("error flushing final bitfield: flusher task is dead");
+        }
     }
 
     fn into_dyn(self) -> Box<dyn BitV> {
@@ -167,7 +196,51 @@ impl BitV for Box<dyn BitV> {
         (**self).flush(flush_async)
     }
 
+    fn finish(&mut self) {
+        (**self).finish();
+    }
+
     fn into_dyn(self) -> Box<dyn BitV> {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn partial_write(file: &File) -> anyhow::Result<()> {
+        file.pwrite_all(0, &[0xff])?;
+        Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into())
+    }
+
+    #[test]
+    fn failed_write_invalidates_partial_fastresume_snapshot() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("torrent.bitv");
+        fs::write(&path, [0, 0])?;
+        let writer = File::options().write(true).open(&path)?;
+        let error = write_or_invalidate(&writer, partial_write).unwrap_err();
+        assert_eq!(
+            error.downcast::<std::io::Error>()?.kind(),
+            std::io::ErrorKind::WriteZero
+        );
+        assert!(fs::read(path)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_old_writer_preserves_replacement_fastresume_snapshot() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("torrent.bitv");
+        let old = File::create(&path)?;
+        fs::rename(&path, dir.path().join("retired.bitv"))?;
+        fs::write(&path, [0x80, 0x40])?;
+
+        assert!(write_or_invalidate(&old, partial_write).is_err());
+        assert_eq!(old.metadata()?.len(), 0);
+        assert_eq!(fs::read(path)?, [0x80, 0x40]);
+        Ok(())
     }
 }

@@ -7,6 +7,18 @@ tokio::task_local! {
     // The tracker of the tasks spawned from the current task, inherited by
     // the tasks it spawns.
     static TASKS: TaskTracker;
+    static TORRENT_WORKERS: TaskTracker;
+}
+
+/// Include isolated transports in the lifetime of the live torrent
+/// as well as in the parent session's task tracker.
+pub async fn with_torrent_workers<F: Future>(workers: TaskTracker, fut: F) -> F::Output {
+    TORRENT_WORKERS.scope(workers, fut).await
+}
+
+/// Capture the caller's transport owner before crossing a task boundary.
+pub fn current_torrent_workers() -> Option<TaskTracker> {
+    TORRENT_WORKERS.try_with(TaskTracker::clone).ok()
 }
 
 /// Runs `fut` so that every task spawned through this module while it runs,

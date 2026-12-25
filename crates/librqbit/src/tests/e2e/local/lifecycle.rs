@@ -1,0 +1,150 @@
+// SPDX-FileCopyrightText: 2021 Igor Katson
+// SPDX-FileCopyrightText: 2026 TorrPlay
+// SPDX-License-Identifier: Apache-2.0
+
+use super::*;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn canceling_an_initializing_torrent_does_not_keep_the_session_alive() -> anyhow::Result<()> {
+    let tracker = Tracker::start(None, None).await?;
+    let dir = tempfile::tempdir()?;
+    let session = Session::new_with_opts(dir.path().to_path_buf(), local_session()).await?;
+    let semaphore = &session.concurrent_initialize_semaphore;
+    let gate = semaphore
+        .acquire_many(semaphore.available_permits().try_into()?)
+        .await?;
+    let handle = session
+        .add_torrent(
+            AddTorrent::from_bytes(fixture(false, &tracker.url, None)),
+            None,
+        )
+        .await?
+        .into_handle()
+        .context("torrent was not added")?;
+    let weak_session = Arc::downgrade(&session);
+    session.cancellation_token().cancel();
+    session.tasks.close();
+    timeout(TIMEOUT, session.tasks.wait()).await?;
+    drop(gate);
+    drop(handle);
+    drop(session);
+    tracker.stop().await?;
+    assert!(
+        weak_session.upgrade().is_none(),
+        "pending tracker discovery retained the canceled session"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn canceled_delete_reserves_the_registration_until_retry_drains_it() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let session = Session::new_with_opts(
+        dir.path().into(),
+        SessionOptions {
+            disable_trackers: true,
+            ..local_session()
+        },
+    )
+    .await?;
+    let result = timeout(TIMEOUT, async {
+        let bytes = fixture(true, &Url::parse("http://127.0.0.1:9/announce")?, None);
+        let add = || {
+            session.add_torrent(
+                AddTorrent::from_bytes(bytes.clone()),
+                Some(AddTorrentOptions {
+                    overwrite: true,
+                    ..Default::default()
+                }),
+            )
+        };
+        let handle = add().await?.into_handle().context("missing registration")?;
+        handle.wait_until_initialized().await?;
+        let held = handle.workers.token();
+        let id = handle.id();
+        {
+            let mut deleting = Box::pin(session.delete(TorrentIdOrHash::Id(id), false));
+            ensure!(futures::poll!(&mut deleting).is_pending());
+            ensure!(
+                session.get(TorrentIdOrHash::Id(id)).is_some(),
+                "lost draining ID"
+            );
+            ensure!(Arc::ptr_eq(&handle, &add().await?.into_handle().unwrap()));
+        }
+        ensure!(handle.is_paused());
+        let mut retry = Box::pin(session.delete(TorrentIdOrHash::Hash(handle.info_hash()), false));
+        ensure!(futures::poll!(&mut retry).is_pending());
+        // An admitted check may still be writing after peer workers drain.
+        let checking = handle.checks.token();
+        drop(held);
+        handle.workers.wait().await;
+        ensure!(futures::poll!(&mut retry).is_pending());
+        ensure!(session.get(TorrentIdOrHash::Id(id)).is_some());
+        drop(checking);
+        retry.await?;
+        ensure!(session.get(TorrentIdOrHash::Id(id)).is_none());
+        let replacement = add().await?.into_handle().context("missing replacement")?;
+        ensure!(!Arc::ptr_eq(&replacement, &handle));
+        ensure!(session.unpause(&handle).await.is_err());
+        anyhow::Ok(())
+    })
+    .await;
+    timeout(TIMEOUT, session.stop()).await?;
+    result?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fatal_recovery_waits_for_the_failed_generation() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let session = Session::new_with_opts(
+        dir.path().into(),
+        SessionOptions {
+            disable_trackers: true,
+            ..local_session()
+        },
+    )
+    .await?;
+    let result = timeout(TIMEOUT, async {
+        let bytes = fixture(true, &Url::parse("http://127.0.0.1:9/announce")?, None);
+        let handle = session
+            .add_torrent(
+                AddTorrent::from_bytes(bytes),
+                Some(AddTorrentOptions {
+                    overwrite: true,
+                    ..Default::default()
+                }),
+            )
+            .await?
+            .into_handle()
+            .context("missing torrent")?;
+        handle.wait_until_initialized().await?;
+        let live = handle.live().context("expected live state")?;
+        let held = live.workers.token();
+        ensure!(
+            live.on_fatal_error(anyhow::anyhow!("fixture storage failure"))
+                .is_err()
+        );
+        live.wait_for_cancellation().await;
+        while handle.live().is_some() {
+            tokio::task::yield_now().await;
+        }
+        ensure!(handle.wait_until_initialized().await.is_err());
+        let mut resume = Box::pin(session.unpause(&handle));
+        ensure!(
+            futures::poll!(&mut resume).is_pending(),
+            "restarted before cleanup"
+        );
+        ensure!(handle.live().is_none());
+        drop(held);
+        resume.await?;
+        handle.wait_until_initialized().await?;
+        ensure!(!Arc::ptr_eq(
+            &live,
+            &handle.live().context("restart failed")?
+        ));
+        anyhow::Ok(())
+    })
+    .await;
+    timeout(TIMEOUT, session.stop()).await?;
+    result?
+}

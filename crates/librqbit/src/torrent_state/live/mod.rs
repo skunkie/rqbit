@@ -181,6 +181,7 @@ pub enum AddIncomingPeerResult {
 }
 
 pub struct TorrentStateLive {
+    pub(crate) workers: tokio_util::task::TaskTracker,
     peers: PeerStates,
     pub(crate) shared: Arc<ManagedTorrentShared>,
     metadata: Arc<TorrentMetadata>,
@@ -234,6 +235,7 @@ impl TorrentStateLive {
         paused: TorrentStatePaused,
         fatal_errors_tx: tokio::sync::oneshot::Sender<anyhow::Error>,
         cancellation_token: CancellationToken,
+        workers: tokio_util::task::TaskTracker,
     ) -> anyhow::Result<Arc<Self>> {
         let (peer_queue_tx, peer_queue_rx) = unbounded_channel();
         let session = paused
@@ -297,6 +299,7 @@ impl TorrentStateLive {
             finished_notify: Notify::new(),
             down_speed_estimator,
             up_speed_estimator,
+            workers,
             cancellation_token,
             have_broadcast_tx,
             session_stats,
@@ -374,7 +377,11 @@ impl TorrentStateLive {
                 span,
                 name,
                 self.cancellation_token.clone(),
-                fut,
+                self.workers
+                    .track_future(librqbit_core::spawn_utils::with_torrent_workers(
+                        self.workers.clone(),
+                        fut,
+                    )),
             ),
             None => spawn_with_cancel(span, name, self.cancellation_token.clone(), fut),
         };
@@ -937,7 +944,7 @@ impl TorrentStateLive {
         })
     }
 
-    fn on_fatal_error(&self, e: anyhow::Error) -> anyhow::Result<()> {
+    pub(crate) fn on_fatal_error(&self, e: anyhow::Error) -> anyhow::Result<()> {
         let mut g = self.lock_write("fatal_error");
         let tx = g
             .fatal_errors_tx

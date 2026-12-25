@@ -13,6 +13,7 @@
 //!        None // options
 //!     ).await.unwrap().into_handle().unwrap();
 //!     managed_torrent_handle.wait_until_completed().await.unwrap();
+//!     session.stop().await;
 //! })
 //! ```
 //!

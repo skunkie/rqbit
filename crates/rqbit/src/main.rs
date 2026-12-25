@@ -768,18 +768,20 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
                     session.watch_folder(Path::new(watch_folder));
                 }
 
-                let http_api_fut = start_http_api(
-                    cancel,
-                    session.clone(),
-                    opts.http_api_listen_addr
-                        .unwrap_or((Ipv4Addr::LOCALHOST, 3030).into()),
-                    http_api_opts,
-                    &opts,
-                    log_config,
-                )
-                .await?;
-
-                http_api_fut.await
+                run_server(&session, async {
+                    let server = start_http_api(
+                        cancel,
+                        session.clone(),
+                        opts.http_api_listen_addr
+                            .unwrap_or((Ipv4Addr::LOCALHOST, 3030).into()),
+                        http_api_opts,
+                        &opts,
+                        log_config,
+                    )
+                    .await?;
+                    server.await
+                })
+                .await
             }
         },
         SubCommand::Download(download_opts) => {
@@ -990,6 +992,16 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
         }
         SubCommand::Completions(_) => unreachable!(),
     }
+}
+
+async fn run_server(
+    session: &Session,
+    server: impl Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    // Even a listener setup failure can race a restore or a pending write.
+    let result = server.await;
+    session.stop().await;
+    result
 }
 
 async fn start_http_api(
@@ -1238,6 +1250,56 @@ fn spawn_stats_printer(session: Arc<Session>) {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn server_exit_joins_admitted_work_and_preserves_result() -> anyhow::Result<()> {
+        use super::*;
+        use tokio::{sync::oneshot, time::timeout};
+
+        timeout(Duration::from_secs(5), async {
+            for cancelled in [false, true] {
+                let session = Session::new_with_opts(
+                    PathBuf::new(),
+                    SessionOptions {
+                        dht: None,
+                        disable_local_service_discovery: true,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+                // A child started in the session's task scope can outlive
+                // the cancelable worker that submitted it.
+                let (ready, started) = oneshot::channel();
+                let (release, held) = oneshot::channel();
+                session.spawn(debug_span!("submit"), "submit", async move {
+                    let task = librqbit_spawn(debug_span!("held"), "held", async move {
+                        held.await?;
+                        anyhow::Ok(())
+                    });
+                    ready.send(task).unwrap();
+                    Ok(())
+                });
+                let task = started.await?;
+                let mut serving = Box::pin(run_server(&session, async {
+                    if cancelled {
+                        session.cancellation_token().cancel();
+                        bail!("server cancelled");
+                    }
+                    Ok(())
+                }));
+                let pending = futures::poll!(&mut serving).is_pending();
+                release.send(()).unwrap();
+                assert!(pending, "server exited with session work in flight");
+                let result = serving.await;
+                assert!(session.cancellation_token().is_cancelled());
+                assert_eq!(result.is_err(), cancelled);
+                assert!(task.is_finished());
+                task.await?;
+            }
+            anyhow::Ok(())
+        })
+        .await?
+    }
+
     #[cfg(not(target_os = "windows"))]
     #[test]
     fn test_parse_umask() {

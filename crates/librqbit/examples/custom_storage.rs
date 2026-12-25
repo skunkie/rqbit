@@ -75,7 +75,7 @@ async fn main() -> anyhow::Result<()> {
         Err(_) => unsafe { std::env::set_var("RUST_LOG", "info") },
     }
     tracing_subscriber::fmt::init();
-    let s = librqbit::Session::new_with_opts(
+    let session = librqbit::Session::new_with_opts(
         Default::default(),
         SessionOptions {
             dht: Some(DhtSessionConfig {
@@ -87,29 +87,30 @@ async fn main() -> anyhow::Result<()> {
         },
     )
     .await?;
-    let handle = s
-        .add_torrent(
-            librqbit::AddTorrent::TorrentFileBytes(Bytes::from_static(include_bytes!(
-                "../resources/ubuntu-21.04-live-server-amd64.iso.torrent"
-            ))),
-            Some(librqbit::AddTorrentOptions {
-                storage_factory: Some(CustomStorageFactory::default().boxed()),
-                paused: false,
-                ..Default::default()
-            }),
-        )
-        .await?
-        .into_handle()
-        .unwrap();
-    tokio::spawn({
-        let h = handle.clone();
-        async move {
-            loop {
-                info!("{}", h.stats());
-                tokio::time::sleep(Duration::from_secs(1)).await;
+    let result = async {
+        let handle = session
+            .add_torrent(
+                librqbit::AddTorrent::TorrentFileBytes(Bytes::from_static(include_bytes!(
+                    "../resources/ubuntu-21.04-live-server-amd64.iso.torrent"
+                ))),
+                Some(librqbit::AddTorrentOptions {
+                    storage_factory: Some(CustomStorageFactory::default().boxed()),
+                    paused: false,
+                    ..Default::default()
+                }),
+            )
+            .await?
+            .into_handle()
+            .unwrap();
+        let mut completed = handle.wait_until_completed();
+        loop {
+            tokio::select! {
+                result = &mut completed => break result,
+                _ = tokio::time::sleep(Duration::from_secs(1)) => info!("{}", handle.stats()),
             }
         }
-    });
-    handle.wait_until_completed().await?;
-    Ok(())
+    }
+    .await;
+    session.stop().await;
+    result
 }

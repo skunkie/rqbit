@@ -24,7 +24,7 @@ use futures::future::BoxFuture;
 use librqbit_core::hash_id::Id20;
 use librqbit_core::lengths::{Lengths, ValidPieceIndex};
 
-use librqbit_core::spawn_utils::{spawn_with_cancel, spawn_with_cancel_in};
+use librqbit_core::spawn_utils::{spawn_in, spawn_with_cancel};
 use librqbit_core::torrent_metainfo::ValidatedTorrentMetaV1Info;
 pub use live::*;
 use parking_lot::RwLock;
@@ -214,6 +214,15 @@ impl ManagedTorrentShared {
 }
 
 pub struct ManagedTorrent {
+    // A pause publishes its state before asynchronous cleanup completes.
+    // Keep the drain reachable even if the pausing caller is canceled.
+    pub(crate) workers: tokio_util::task::TaskTracker,
+    // Pause only signals the check. Deletion has to join its storage writes.
+    pub(crate) checks: tokio_util::task::TaskTracker,
+    pub(crate) lifecycle: Arc<tokio::sync::Mutex<()>>,
+    // Set under the lifecycle lock before the first destructive persistence
+    // operation. Duplicate adds also check it without waiting for that lock.
+    pub(crate) deletion_pending: AtomicBool,
     // Static torrent configuration that doesn't change.
     pub shared: Arc<ManagedTorrentShared>,
     // Torrent metadata. Maybe be None when the magnet is resolving (not implemented yet)
@@ -226,6 +235,14 @@ pub struct ManagedTorrent {
 }
 
 impl ManagedTorrent {
+    pub(crate) fn ensure_not_deleting(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.deletion_pending.load(Ordering::Acquire),
+            "torrent deletion pending"
+        );
+        Ok(())
+    }
+
     pub fn id(&self) -> TorrentId {
         self.shared.id
     }
@@ -374,7 +391,29 @@ impl ManagedTorrent {
         }
     }
 
-    fn stop_with_error(&self, live: &Arc<TorrentStateLive>, error: anyhow::Error) {
+    // Lifecycle callers serialize transitions, but never hold a state
+    // guard while waiting for workers. A canceled wait leaves the tracker
+    // closed so the next transition can finish the same drain.
+    pub(crate) fn begin_pause(&self) -> anyhow::Result<()> {
+        let result = self.pause();
+        self.workers.close();
+        result
+    }
+
+    pub(crate) async fn pause_and_drain(&self) -> anyhow::Result<()> {
+        let result = self.begin_pause();
+        self.workers.wait().await;
+        result
+    }
+
+    pub(crate) async fn prepare_restart(&self) {
+        if self.workers.is_closed() {
+            self.workers.wait().await;
+        }
+    }
+
+    async fn stop_with_error(&self, live: &Arc<TorrentStateLive>, error: anyhow::Error) {
+        let _lifecycle = self.lifecycle.lock().await;
         self.shared
             .spawner
             .block_in_place(|| live.quiesce_storage());
@@ -389,6 +428,9 @@ impl ManagedTorrent {
                 "error pausing live torrent during fatal error handling: {err:#}",
             );
         }
+        // The receiver uses the failing generation's own cancellation
+        // token. Leave joining to the next lifecycle operation.
+        self.workers.close();
         g.state = ManagedTorrentState::Error(error);
         self.state_change_notify.notify_waiters();
     }
@@ -409,6 +451,7 @@ impl ManagedTorrent {
             token: CancellationToken,
         ) -> anyhow::Result<()> {
             let mut g = g.unwrap_or_else(|| t.locked.write());
+            anyhow::ensure!(!token.is_cancelled(), "session stopped");
 
             match &g.state {
                 ManagedTorrentState::Live(_) => {
@@ -426,22 +469,36 @@ impl ManagedTorrent {
                     let span = t.shared().span.clone();
                     let token = token.clone();
 
-                    spawn_with_cancel_in(
+                    let checking = t.checks.token();
+                    spawn_in(
                         &session.tasks.clone(),
                         debug_span!(parent: span.clone(), "initialize_and_start"),
                         "initialize_and_start",
-                        token.clone(),
                         async move {
+                            let _checking = checking;
                             let concurrent_init_semaphore =
                                 session.concurrent_initialize_semaphore.clone();
-                            let _permit = concurrent_init_semaphore
-                                .acquire()
-                                .await
-                                .context("bug: concurrent init semaphore was closed")?;
+                            // Queued checks can exit immediately. Once admitted, let
+                            // the check finish any filesystem mutations before the
+                            // trackers drain. Shutdown requests a pause between pieces.
+                            let _permit = tokio::select! {
+                                biased;
+                                _ = token.cancelled() => {
+                                    init.finish_check();
+                                    return Ok(());
+                                }
+                                permit = concurrent_init_semaphore.acquire() =>
+                                    permit.context("bug: concurrent init semaphore was closed")?,
+                            };
 
                             let check_result = init.check().await;
                             let mut g = t.locked.write();
                             init.finish_check();
+                            // Shutdown may already have finished this registration.
+                            // Drop the check result and its writer instead of publishing it.
+                            if token.is_cancelled() {
+                                return Ok(());
+                            }
                             if !matches!(
                                 &g.state,
                                 ManagedTorrentState::Initializing(current) if Arc::ptr_eq(current, &init)
@@ -484,7 +541,7 @@ impl ManagedTorrent {
                     }
                     let paused = g.state.take().assert_paused();
                     let (tx, rx) = tokio::sync::oneshot::channel();
-                    let live = TorrentStateLive::new(paused, tx, token.clone())?;
+                    let live = TorrentStateLive::new(paused, tx, token.clone(), t.workers.clone())?;
                     g.state = ManagedTorrentState::Live(live.clone());
                     t.state_change_notify.notify_waiters();
 
@@ -521,6 +578,13 @@ impl ManagedTorrent {
             .upgrade()
             .context("session is dead, cannot start torrent")?;
         let mut g = self.locked.write();
+        // Shutdown can quiesce this registration independently of a
+        // suspended caller. It must never race a late tracker reopen.
+        anyhow::ensure!(
+            !session.cancellation_token().is_cancelled(),
+            "session stopped"
+        );
+        self.workers.reopen();
         if g.paused == start_paused
             && let ManagedTorrentState::Initializing(init) = &g.state
             && init.is_check_running()
@@ -589,6 +653,7 @@ impl ManagedTorrent {
         writes_enabled: Option<&AtomicBool>,
     ) -> anyhow::Result<usize> {
         let mut g = self.locked.write();
+        self.ensure_not_deleting()?;
         self.invalidations.fetch_add(1, Ordering::Release);
         match &mut g.state {
             ManagedTorrentState::Live(live) => live.invalidate_pieces(pieces, writes_enabled),
@@ -697,6 +762,7 @@ impl ManagedTorrent {
         async move {
             // TODO: rewrite, this polling is horrible
             loop {
+                self.ensure_not_deleting()?;
                 let done = self.with_state(|s| match s {
                     ManagedTorrentState::Initializing(_) => Ok(false),
                     ManagedTorrentState::Error(e) => bail!("{:?}", e),
@@ -721,6 +787,7 @@ impl ManagedTorrent {
         async move {
             // TODO: rewrite, this polling is horrible
             let live = loop {
+                self.ensure_not_deleting()?;
                 let live = self.with_state(|s| match s {
                     ManagedTorrentState::Initializing(_) | ManagedTorrentState::Paused(_) => {
                         Ok(None)
@@ -798,7 +865,7 @@ fn spawn_fatal_errors_receiver(
                 Err(_) => return Ok(()),
             };
             if let (Some(state), Some(live)) = (state.upgrade(), live.upgrade()) {
-                state.stop_with_error(&live, e);
+                state.stop_with_error(&live, e).await;
             } else {
                 warn!(
                     ?id,

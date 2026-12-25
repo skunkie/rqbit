@@ -31,43 +31,40 @@ async fn main() -> Result<(), anyhow::Error> {
         .await
         .context("error creating session")?;
 
-    // Add the torrent to the session
-    let handle = match session
-        .add_torrent(
-            AddTorrent::from_url(MAGNET_LINK),
-            Some(AddTorrentOptions {
-                // Allow writing on top of existing files.
-                overwrite: true,
-                ..Default::default()
-            }),
-        )
-        .await
-        .context("error adding torrent")?
-    {
-        AddTorrentResponse::Added(_, handle) => handle,
-        // For a brand new session other variants won't happen.
-        _ => unreachable!(),
-    };
+    let result = async {
+        // Add the torrent to the session
+        let handle = match session
+            .add_torrent(
+                AddTorrent::from_url(MAGNET_LINK),
+                Some(AddTorrentOptions {
+                    // Allow writing on top of existing files.
+                    overwrite: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .context("error adding torrent")?
+        {
+            AddTorrentResponse::Added(_, handle) => handle,
+            // For a brand new session other variants won't happen.
+            _ => unreachable!(),
+        };
 
-    handle.with_metadata(|r| {
-        info!("Details: {:?}", &r.info);
-    })?;
+        handle.with_metadata(|r| {
+            info!("Details: {:?}", &r.info);
+        })?;
 
-    // Print stats periodically.
-    tokio::spawn({
-        let handle = handle.clone();
-        async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                let stats = handle.stats();
-                info!("{stats:}");
+        let mut completed = handle.wait_until_completed();
+        loop {
+            tokio::select! {
+                result = &mut completed => break result,
+                _ = tokio::time::sleep(Duration::from_secs(1)) => info!("{}", handle.stats()),
             }
         }
-    });
-
-    // Wait until the download is completed
-    handle.wait_until_completed().await?;
+    }
+    .await;
+    session.stop().await;
+    result?;
     info!("torrent downloaded");
-
     Ok(())
 }

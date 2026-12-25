@@ -1,6 +1,6 @@
 use std::{
     marker::PhantomData,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use anyhow::Context;
@@ -77,7 +77,7 @@ impl<'a> FileOps<'a> {
     pub fn initial_check(
         &self,
         progress: &AtomicU64,
-        pause_requested: &AtomicBool,
+        pause_requested: impl Fn() -> bool,
     ) -> anyhow::Result<BF> {
         let mut have_pieces =
             BF::from_boxed_slice(vec![0u8; self.torrent.lengths().piece_bitfield_bytes()].into());
@@ -114,7 +114,7 @@ impl<'a> FileOps<'a> {
         let mut read_buffer = vec![0u8; 65536];
 
         for piece_info in self.torrent.lengths().iter_piece_infos() {
-            if pause_requested.load(Ordering::Relaxed) {
+            if pause_requested() {
                 return Err(InitialCheckPaused.into());
             }
 

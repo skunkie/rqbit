@@ -29,6 +29,8 @@ enum Invalid {
     Length,
     /// A sampled piece failed its hash check.
     Corrupt,
+    /// Shutdown interrupted validation without proving corruption.
+    Cancelled,
 }
 
 use super::{ManagedTorrentShared, TorrentMetadata, paused::TorrentStatePaused};
@@ -99,7 +101,7 @@ impl TorrentStateInitializing {
         let hp = have_pieces?;
         match self.validate_have_pieces(hp).await {
             Ok(hp) => Some(hp),
-            Err(Invalid::Length) => None,
+            Err(Invalid::Length | Invalid::Cancelled) => None,
             Err(Invalid::Corrupt) => {
                 if let Err(e) = bitv_factory.clear(self.shared.id.into()).await {
                     warn!(id=?self.shared.id, info_hash = ?self.shared.info_hash, "error clearing bitfield: {e:#}");
@@ -140,6 +142,8 @@ impl TorrentStateInitializing {
             return Err(Invalid::Length);
         }
 
+        let session = self.shared.session.upgrade().ok_or(Invalid::Cancelled)?;
+        let stopped = session.cancellation_token();
         let is_broken = self
             .shared
             .spawner
@@ -194,8 +198,11 @@ impl TorrentStateInitializing {
                     })
                     .enumerate()
                 {
+                    if stopped.is_cancelled() {
+                        return Err(Invalid::Cancelled);
+                    }
                     if !matches!(fo.check_piece(piece_id), Ok(true)) {
-                        return true;
+                        return Ok(true);
                     }
 
                     #[allow(clippy::cast_possible_truncation)]
@@ -206,9 +213,9 @@ impl TorrentStateInitializing {
                     self.checked_bytes.store(progress, Ordering::Relaxed);
                 }
 
-                false
+                Ok(false)
             })
-            .await;
+            .await?;
 
         if is_broken {
             warn!(
@@ -226,17 +233,14 @@ impl TorrentStateInitializing {
     pub async fn check(&self) -> anyhow::Result<TorrentStatePaused> {
         self.checked_bytes.store(0, Ordering::Relaxed);
         let id: TorrentIdOrHash = self.shared.info_hash.into();
-        let bitv_factory = self
-            .shared
-            .session
-            .upgrade()
-            .context("session is dead")?
-            .bitv_factory
-            .clone();
+        let session = self.shared.session.upgrade().context("session is dead")?;
+        let stopped = session.cancellation_token();
+        let bitv_factory = &session.bitv_factory;
         let initial_pieces = match &self.shared.options.initial_pieces {
             Some(bytes) if !self.previously_errored => self.validate_initial_pieces(bytes).await,
             _ => None,
         };
+        anyhow::ensure!(!stopped.is_cancelled(), "session stopped");
         let have_pieces = if let Some(initial_pieces) = initial_pieces {
             Some(
                 bitv_factory
@@ -254,7 +258,8 @@ impl TorrentStateInitializing {
                 .load(id)
                 .await
                 .context("error loading have_pieces")?;
-            self.validate_fastresume(&*bitv_factory, loaded).await
+            self.validate_fastresume(bitv_factory.as_ref(), loaded)
+                .await
         };
 
         let have_pieces = match have_pieces {
@@ -266,9 +271,13 @@ impl TorrentStateInitializing {
                     .spawner
                     .block_in_place_with_semaphore(|| {
                         FileOps::new(&self.metadata.info, &self.files, &self.metadata.file_infos)
-                            .initial_check(&self.checked_bytes, &self.pause_requested)
+                            .initial_check(&self.checked_bytes, || {
+                                self.pause_requested.load(Ordering::Relaxed)
+                                    || stopped.is_cancelled()
+                            })
                     })
                     .await?;
+                anyhow::ensure!(!stopped.is_cancelled(), "session stopped");
                 bitv_factory
                     .store_initial_check(id, have_pieces)
                     .await
@@ -276,6 +285,7 @@ impl TorrentStateInitializing {
             }
         };
 
+        anyhow::ensure!(!stopped.is_cancelled(), "session stopped");
         let selected_pieces = compute_selected_pieces(
             self.metadata.lengths(),
             |idx| {

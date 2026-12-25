@@ -677,6 +677,9 @@ impl Session {
                 .peer_id
                 .unwrap_or_else(|| generate_azereus_style(*b"rQ", crate_version!()));
             let token = opts.cancellation_token.take().unwrap_or_default();
+            // Workers can start before construction finishes. Cancel them on
+            // every error or dropped startup future, including during restore.
+            let startup = token.clone().drop_guard();
 
             #[cfg(feature = "disable-upload")]
             if opts.disable_upload {
@@ -996,6 +999,7 @@ impl Session {
             }
 
             session.start_speed_estimator_updater();
+            startup.disarm();
 
             Ok(session)
         })
@@ -1204,6 +1208,9 @@ impl Session {
 
     /// Stop the session and all managed tasks.
     pub async fn stop(&self) {
+        // Fence publication before taking the snapshot. Pending magnets
+        // have no registration yet and must observe shutdown independently.
+        self.cancellation_token.cancel();
         let torrents = self
             .db
             .read()
@@ -1212,12 +1219,21 @@ impl Session {
             .cloned()
             .collect::<Vec<_>>();
         for torrent in torrents {
-            if let Err(e) = torrent.pause() {
+            // A caller may have stopped polling with the lifecycle mutex
+            // held. Terminal shutdown uses the state lock directly. Start
+            // checks cancellation under that same lock before reopening.
+            if let Err(e) = torrent.pause_and_drain().await {
                 debug!("error pausing torrent: {e:#}");
             }
+            // The session joins the JSON fastresume writer below. Its sender
+            // can outlive shutdown in a paused or partially deleted handle.
+            torrent.with_quiesced_state_mut(|state| {
+                if let ManagedTorrentState::Paused(paused) = state {
+                    paused.chunk_tracker.get_have_pieces_mut().finish();
+                }
+            });
         }
-        self.cancellation_token.cancel();
-        // Every task the session spawned ends on cancellation.
+        // Join canceled workers and final bitfield writes.
         self.tasks.close();
         self.tasks.wait().await;
     }
@@ -1238,6 +1254,7 @@ impl Session {
         opts: Option<AddTorrentOptions>,
     ) -> BoxFuture<'a, anyhow::Result<AddTorrentResponse>> {
         let fut = async move {
+            self.ensure_running()?;
             let mut opts = opts.unwrap_or_default();
             let add_res = match add {
                 AddTorrent::Url(magnet)
@@ -1390,14 +1407,23 @@ impl Session {
 
         let mut seen_peers = Vec::new();
         let mut lookup_peers = None;
+        let workers = TaskTracker::new();
         let metadata = match metadata {
             Some(metadata) => metadata,
             None => {
                 let peer_rx = make_peer_rx(trackers.clone(), TorrentPrivacy::Unknown).context(
                     "no known way to resolve peers (no DHT, no trackers, no initial_peers)",
                 )?;
+                // A public magnet can carry a partially polled tracker
+                // stream into its live registration. Paused and list-only
+                // requests retain the caller's independent cleanup scope.
+                let owner = if start_immediately {
+                    workers.clone()
+                } else {
+                    librqbit_core::spawn_utils::current_torrent_workers().unwrap_or_default()
+                };
                 let resolved = self
-                    .resolve_magnet(info_hash, peer_rx, &trackers, opts.peer_opts)
+                    .lookup_magnet(info_hash, peer_rx, trackers.clone(), opts.peer_opts, owner)
                     .await?;
                 // A private torrent must start from its source trackers instead
                 // of keeping the mixed discovery stream used for metadata lookup.
@@ -1511,17 +1537,25 @@ impl Session {
 
         let _permit = self.spawner.semaphore().acquire_owned().await?;
 
+        // Publish a registration only while its initial start owns the
+        // lifecycle lock. A pause must not wait on a peer stream still
+        // held by this function while persistence finishes.
+        let lifecycle = Arc::new(tokio::sync::Mutex::new(()));
+        let _initial_start = lifecycle.clone().lock_owned().await;
         let (managed_torrent, metadata) = {
             let mut g = self.db.write();
-            if let Some((id, handle)) = g.torrents.iter().find_map(|(eid, t)| {
-                if t.info_hash() == info_hash || *eid == id {
-                    Some((*eid, t.clone()))
-                } else {
-                    None
-                }
-            }) {
-                return Ok(AddTorrentResponse::AlreadyManaged(id, handle));
+            self.ensure_running()?;
+            if let Some(handle) = g.torrents.values().find(|t| t.info_hash() == info_hash) {
+                handle.ensure_not_deleting()?;
+                return Ok(AddTorrentResponse::AlreadyManaged(
+                    handle.id(),
+                    handle.clone(),
+                ));
             }
+            anyhow::ensure!(
+                !g.torrents.contains_key(&id),
+                "torrent ID {id} is already reserved"
+            );
 
             let span = debug_span!(parent: self.rs(), "torrent", id);
             let peer_opts = self.merge_peer_opts(opts.peer_opts);
@@ -1575,6 +1609,10 @@ impl Session {
                 false,
             ));
             let handle = Arc::new(ManagedTorrent {
+                workers,
+                checks: Default::default(),
+                lifecycle,
+                deletion_pending: Default::default(),
                 locked: RwLock::new(ManagedTorrentLocked {
                     paused: opts.paused,
                     pending_peer_rx: Default::default(),
@@ -1625,34 +1663,46 @@ impl Session {
     }
 
     pub async fn delete(&self, id: TorrentIdOrHash, delete_files: bool) -> anyhow::Result<()> {
-        let id = match id {
-            TorrentIdOrHash::Id(id) => id,
-            TorrentIdOrHash::Hash(h) => self
-                .db
-                .read()
-                .torrents
-                .values()
-                .find_map(|v| {
-                    if v.info_hash() == h {
-                        Some(v.id())
-                    } else {
-                        None
-                    }
-                })
-                .context("no such torrent in db")?,
-        };
-        let removed = self
-            .db
-            .write()
-            .torrents
-            .remove(&id)
-            .with_context(|| format!("torrent with id {id} did not exist"))?;
-
-        if let Err(e) = removed.pause() {
+        let removed = self.get(id).context("no such torrent in db")?;
+        let id = removed.id();
+        let _lifecycle = removed.lifecycle.clone().lock_owned().await;
+        self.ensure_registered(&removed)?;
+        // Keep both the ID and hash reserved through all cancellation
+        // points. A retry can join the drain on the same registration.
+        if let Err(e) = removed.pause_and_drain().await {
             debug!("error pausing torrent before deletion: {e:#}")
         }
 
-        let metadata = removed.metadata.load_full().expect("TODO");
+        // The check can still own a bitfield temporary file even after
+        // observing pause. Keep both identities reserved until it exits.
+        removed.checks.close();
+        removed.checks.wait().await;
+        if let Some(p) = self.persistence.as_ref() {
+            self.ensure_running()?;
+            removed.deletion_pending.store(true, Ordering::Release);
+            removed.state_change_notify.notify_waiters();
+            p.delete(id)
+                .await
+                .context("deleting torrent from persistence database")?;
+            return self.finish_delete(removed, delete_files);
+        }
+        let _cleanup = self.tasks.token();
+        self.ensure_running()?;
+        removed.deletion_pending.store(true, Ordering::Release);
+        removed.state_change_notify.notify_waiters();
+        self.finish_delete(removed, delete_files)
+    }
+
+    fn finish_delete(
+        &self,
+        removed: ManagedTorrentHandle,
+        delete_files: bool,
+    ) -> anyhow::Result<()> {
+        let id = removed.id();
+        let metadata = removed
+            .metadata
+            .load_full()
+            .expect("registered torrents have resolved metadata");
 
         let storage = removed
             .with_quiesced_state_mut(|s| match s.take() {
@@ -1673,19 +1723,8 @@ impl Session {
                     .create(removed.shared(), &metadata)
             });
 
-        if let Some(p) = self.persistence.as_ref() {
-            if let Err(e) = p.delete(id).await {
-                error!(
-                    ?id,
-                    "error deleting torrent from persistence database: {e:#}"
-                );
-            } else {
-                debug!(?id, "deleted torrent from persistence database")
-            }
-        }
-
-        match (storage, delete_files) {
-            (Err(e), true) => return Err(e).context("torrent deleted, but could not delete files"),
+        let result = match (storage, delete_files) {
+            (Err(e), true) => Err(e).context("torrent deleted, but could not delete files"),
             (Ok(storage), true) => {
                 debug!("will delete files");
                 remove_files_and_dirs(&metadata.file_infos, &storage);
@@ -1698,14 +1737,14 @@ impl Session {
                         removed.shared().options.output_folder
                     )
                 }
+                Ok(())
             }
-            (_, false) => {
-                debug!("not deleting files")
-            }
+            (_, false) => Ok(()),
         };
 
+        self.db.write().torrents.remove(&id);
         info!(id, "deleted torrent");
-        Ok(())
+        result
     }
 
     pub fn make_peer_rx_managed_torrent(
@@ -1914,17 +1953,45 @@ impl Session {
         false
     }
 
+    fn ensure_registered(&self, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.get(TorrentIdOrHash::Id(handle.id()))
+                .is_some_and(|current| Arc::ptr_eq(&current, handle)),
+            "torrent was removed"
+        );
+        Ok(())
+    }
+
+    async fn lock_for_update<'a>(
+        &self,
+        handle: &'a ManagedTorrentHandle,
+    ) -> anyhow::Result<tokio::sync::MutexGuard<'a, ()>> {
+        let guard = handle.lifecycle.lock().await;
+        self.ensure_registered(handle)?;
+        handle.ensure_not_deleting()?;
+        Ok(guard)
+    }
+
     pub async fn pause(&self, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
-        handle.pause()?;
+        let _lifecycle = self.lock_for_update(handle).await?;
+        self.ensure_running()?;
+        // Ordinary pause may interrupt a blocking piece hash. The
+        // caller can release it before restart joins the old workers.
+        handle.begin_pause()?;
+        self.ensure_running()?;
         self.try_update_persistence_metadata(handle).await;
         Ok(())
     }
 
     pub async fn unpause(self: &Arc<Self>, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
+        let _lifecycle = self.lock_for_update(handle).await?;
+        handle.prepare_restart().await;
+        self.ensure_running()?;
         // Starting spawns the torrent's tasks from the caller's task.
         tracked(self.tasks.clone(), async {
             let peer_rx = self.make_peer_rx_managed_torrent(handle, true);
             handle.start(peer_rx, false)?;
+            self.ensure_running()?;
             self.try_update_persistence_metadata(handle).await;
             Ok(())
         })
@@ -1936,7 +2003,10 @@ impl Session {
         handle: &ManagedTorrentHandle,
         only_files: &HashSet<usize>,
     ) -> anyhow::Result<()> {
+        let _lifecycle = self.lock_for_update(handle).await?;
+        self.ensure_running()?;
         handle.update_only_files(only_files)?;
+        self.ensure_running()?;
         self.try_update_persistence_metadata(handle).await;
         Ok(())
     }
@@ -1947,6 +2017,35 @@ impl Session {
 
     pub fn announce_port(&self) -> Option<u16> {
         self.announce_port
+    }
+
+    fn ensure_running(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.cancellation_token.is_cancelled(), "session stopped");
+        Ok(())
+    }
+
+    // The caller may stop polling its add future. Let the session drive
+    // cancellation and join the lookup even when the caller is idle.
+    async fn lookup_magnet(
+        self: &Arc<Self>,
+        info_hash: Id20,
+        peer_rx: PeerStream,
+        trackers: Vec<url::Url>,
+        peer_opts: Option<PeerConnectionOptions>,
+        owner: TaskTracker,
+    ) -> anyhow::Result<ResolveMagnetResult> {
+        use librqbit_core::spawn_utils::with_torrent_workers;
+        use tokio_util::task::AbortOnDropHandle;
+        let session = self.clone();
+        let task = owner.track_future(with_torrent_workers(owner.clone(), async move {
+            let lookup = session.resolve_magnet(info_hash, peer_rx, &trackers, peer_opts);
+            tokio::select! {
+                biased;
+                _ = session.cancellation_token.cancelled() => bail!("session stopped"),
+                result = lookup => result,
+            }
+        }));
+        AbortOnDropHandle::new(self.tasks.spawn(tracked(self.tasks.clone(), task))).await?
     }
 
     async fn resolve_magnet(
