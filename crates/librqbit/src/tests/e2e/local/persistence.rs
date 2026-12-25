@@ -292,6 +292,8 @@ async fn partial_json_delete(retry: bool) -> anyhow::Result<()> {
         };
         let handle = add().await?.into_handle().context("missing registration")?;
         handle.wait_until_initialized().await?;
+        let mut waiting = handle.wait_until_completed();
+        ensure!(futures::poll!(&mut waiting).is_pending());
         let id = TorrentIdOrHash::Id(handle.id());
         let hash = TorrentIdOrHash::Hash(handle.info_hash());
         let base = folder.join(format!("{:?}", handle.info_hash()));
@@ -300,6 +302,7 @@ async fn partial_json_delete(retry: bool) -> anyhow::Result<()> {
         // The first unlink succeeds, but the second path is a directory.
         tokio::fs::create_dir(&bitfield).await?;
         ensure!(session.delete(id, false).await.is_err());
+        ensure!(waiting.await.is_err());
         ensure!(!base.with_extension("torrent").exists());
         ensure!(session.get(hash).is_some());
         let selection = [0].into_iter().collect();
@@ -318,6 +321,7 @@ async fn partial_json_delete(retry: bool) -> anyhow::Result<()> {
         );
         ensure!(session.pause(&handle).await.is_err());
         ensure!(handle.clone().stream(0).await.is_err());
+        ensure!(handle.wait_until_completed().await.is_err());
         ensure!(handle.invalidate_pieces(&[]).is_err());
         ensure!(
             add().await.is_err(),

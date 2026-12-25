@@ -901,10 +901,15 @@ impl TorrentStateLive {
     }
 
     pub async fn wait_until_completed(&self) {
-        if self.is_finished() {
-            return;
+        loop {
+            // The selection can change again before a notified waiter runs.
+            // Subscribe before checking so completion cannot race the wait.
+            let finished = self.finished_notify.notified();
+            if self.is_finished() {
+                return;
+            }
+            finished.await;
         }
-        self.finished_notify.notified().await;
     }
 
     #[cfg(test)]
@@ -965,7 +970,10 @@ impl TorrentStateLive {
         // With the state lock released. A dying peer holds its shard of the peer table
         // while it asks whether the torrent is finished (on_peer_died), so touching the
         // table under the state lock is the reverse order, and the two deadlock.
-        if !hns.finished() {
+        if hns.finished() {
+            // Deselection can satisfy a waiter without another piece arriving.
+            self.finished_notify.notify_waiters();
+        } else {
             self.reconnect_all_not_needed_peers();
         }
         Ok(())

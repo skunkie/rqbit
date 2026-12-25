@@ -37,6 +37,78 @@ async fn canceling_an_initializing_torrent_does_not_keep_the_session_alive() -> 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn completion_waiter_follows_resume_and_file_selection() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let session = Session::new_with_opts(
+        dir.path().into(),
+        SessionOptions {
+            disable_trackers: true,
+            ..local_session()
+        },
+    )
+    .await?;
+    let result = timeout(TIMEOUT, async {
+        let bytes = fixture(true, &Url::parse("http://127.0.0.1:9/announce")?, None);
+        let handle = session
+            .add_torrent(AddTorrent::from_bytes(bytes), None)
+            .await?
+            .into_handle()
+            .context("missing handle")?;
+        handle.wait_until_initialized().await?;
+        let mut waiting = handle.wait_until_completed();
+        ensure!(futures::poll!(&mut waiting).is_pending());
+        session.pause(&handle).await?;
+        ensure!(futures::poll!(&mut waiting).is_pending());
+        session.unpause(&handle).await?;
+        ensure!(futures::poll!(&mut waiting).is_pending());
+        session
+            .update_only_files(&handle, &Default::default())
+            .await?;
+        ensure!(handle.stats().finished);
+        // Reselect the missing file before the waiter consumes the notification.
+        session.update_only_files(&handle, &[0].into()).await?;
+        ensure!(!handle.stats().finished);
+        ensure!(
+            futures::poll!(&mut waiting).is_pending(),
+            "a stale completion notification satisfied the new selection"
+        );
+        session
+            .update_only_files(&handle, &Default::default())
+            .await?;
+        waiting.await
+    })
+    .await;
+    timeout(TIMEOUT, session.stop()).await?;
+    result?
+}
+
+#[tokio::test]
+async fn shutdown_interrupts_waiters_during_initial_check() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let session = Session::new_with_opts(dir.path().into(), local_session()).await?;
+    let semaphore = &session.concurrent_initialize_semaphore;
+    let hold = semaphore
+        .acquire_many(semaphore.available_permits().try_into()?)
+        .await?;
+    let bytes = fixture(true, &Url::parse("http://127.0.0.1:9/announce")?, None);
+    let handle = session
+        .add_torrent(AddTorrent::from_bytes(bytes), None)
+        .await?
+        .into_handle()
+        .context("missing handle")?;
+    let mut initialized = handle.wait_until_initialized();
+    let mut completed = handle.wait_until_completed();
+    ensure!(futures::poll!(&mut initialized).is_pending());
+    ensure!(futures::poll!(&mut completed).is_pending());
+    // A queued check must not require a permit to observe shutdown.
+    timeout(TIMEOUT, session.stop()).await?;
+    drop(hold);
+    ensure!(timeout(TIMEOUT, initialized).await?.is_err());
+    ensure!(timeout(TIMEOUT, completed).await?.is_err());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn canceled_delete_reserves_the_registration_until_retry_drains_it() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let session = Session::new_with_opts(
@@ -72,6 +144,8 @@ async fn canceled_delete_reserves_the_registration_until_retry_drains_it() -> an
             ensure!(Arc::ptr_eq(&handle, &add().await?.into_handle().unwrap()));
         }
         ensure!(handle.is_paused());
+        let mut waiting = handle.wait_until_completed();
+        ensure!(futures::poll!(&mut waiting).is_pending());
         let mut retry = Box::pin(session.delete(TorrentIdOrHash::Hash(handle.info_hash()), false));
         ensure!(futures::poll!(&mut retry).is_pending());
         // An admitted check may still be writing after peer workers drain.
@@ -82,6 +156,7 @@ async fn canceled_delete_reserves_the_registration_until_retry_drains_it() -> an
         ensure!(session.get(TorrentIdOrHash::Id(id)).is_some());
         drop(checking);
         retry.await?;
+        ensure!(waiting.await.is_err());
         ensure!(session.get(TorrentIdOrHash::Id(id)).is_none());
         let replacement = add().await?.into_handle().context("missing replacement")?;
         ensure!(!Arc::ptr_eq(&replacement, &handle));
@@ -119,6 +194,8 @@ async fn fatal_recovery_waits_for_the_failed_generation() -> anyhow::Result<()> 
             .context("missing torrent")?;
         handle.wait_until_initialized().await?;
         let live = handle.live().context("expected live state")?;
+        let mut waiting = handle.wait_until_completed();
+        ensure!(futures::poll!(&mut waiting).is_pending());
         let held = live.workers.token();
         ensure!(
             live.on_fatal_error(anyhow::anyhow!("fixture storage failure"))
@@ -128,6 +205,7 @@ async fn fatal_recovery_waits_for_the_failed_generation() -> anyhow::Result<()> 
         while handle.live().is_some() {
             tokio::task::yield_now().await;
         }
+        ensure!(waiting.await.is_err());
         ensure!(handle.wait_until_initialized().await.is_err());
         let mut resume = Box::pin(session.unpause(&handle));
         ensure!(

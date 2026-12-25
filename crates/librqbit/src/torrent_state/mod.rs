@@ -757,59 +757,55 @@ impl ManagedTorrent {
         resp
     }
 
-    #[inline(never)]
+    /// Wait for a live or paused torrent. Initialization failure, deletion
+    /// and session shutdown interrupt the wait with an error.
     pub fn wait_until_initialized(&self) -> BoxFuture<'_, anyhow::Result<()>> {
-        async move {
-            // TODO: rewrite, this polling is horrible
-            loop {
-                self.ensure_not_deleting()?;
-                let done = self.with_state(|s| match s {
-                    ManagedTorrentState::Initializing(_) => Ok(false),
-                    ManagedTorrentState::Error(e) => bail!("{:?}", e),
-                    ManagedTorrentState::None => bail!("bug: torrent state is None"),
-                    _ => Ok(true),
-                })?;
-                if done {
-                    return Ok(());
-                }
-                let _ = timeout(
-                    Duration::from_millis(100),
-                    self.state_change_notify.notified(),
-                )
-                .await;
+        self.wait_for_state(false).boxed()
+    }
+
+    /// Wait for the live torrent to finish the current file selection.
+    /// A pause suspends the wait until resume. Changing the selection can
+    /// satisfy the wait. Torrent errors, deletion and session shutdown return
+    /// an error.
+    pub fn wait_until_completed(&self) -> BoxFuture<'_, anyhow::Result<()>> {
+        self.wait_for_state(true).boxed()
+    }
+
+    async fn wait_for_state(&self, completion: bool) -> anyhow::Result<()> {
+        let stopped = self
+            .shared
+            .session
+            .upgrade()
+            .context("session dropped")?
+            .cancellation_token()
+            .clone();
+        loop {
+            // Subscribe before inspecting state. A pause can replace the live
+            // generation while its own completion signal is still pending.
+            let changed = self.state_change_notify.notified();
+            self.ensure_not_deleting()?;
+            anyhow::ensure!(!stopped.is_cancelled(), "session stopped");
+            let live = match &self.locked.read().state {
+                ManagedTorrentState::Initializing(_) => None,
+                ManagedTorrentState::Paused(_) if completion => None,
+                ManagedTorrentState::Live(live) if completion => Some(live.clone()),
+                ManagedTorrentState::Error(e) => bail!("{e:?}"),
+                ManagedTorrentState::None => bail!("torrent removed"),
+                _ => return Ok(()),
+            };
+            tokio::select! {
+                biased;
+                _ = stopped.cancelled() => bail!("session stopped"),
+                _ = changed => continue,
+                _ = async {
+                    if let Some(live) = &live {
+                        live.wait_until_completed().await;
+                    }
+                }, if live.is_some() => return Ok(()),
             }
         }
-        .boxed()
     }
 
-    #[inline(never)]
-    pub fn wait_until_completed(&self) -> BoxFuture<'_, anyhow::Result<()>> {
-        async move {
-            // TODO: rewrite, this polling is horrible
-            let live = loop {
-                self.ensure_not_deleting()?;
-                let live = self.with_state(|s| match s {
-                    ManagedTorrentState::Initializing(_) | ManagedTorrentState::Paused(_) => {
-                        Ok(None)
-                    }
-                    ManagedTorrentState::Live(l) => Ok(Some(l.clone())),
-                    ManagedTorrentState::Error(e) => bail!("{:?}", e),
-                    ManagedTorrentState::None => bail!("bug: torrent state is None"),
-                })?;
-                if let Some(live) = live {
-                    break live;
-                }
-                let _ = timeout(Duration::from_secs(1), self.state_change_notify.notified()).await;
-            };
-
-            live.wait_until_completed().await;
-            Ok(())
-        }
-        .boxed()
-    }
-
-    // Returns true if needed to unpause torrent.
-    // This is just implementation detail - it's easier to pause/unpause than to tinker with internals.
     pub(crate) fn update_only_files(&self, only_files: &HashSet<usize>) -> anyhow::Result<()> {
         let metadata = self.metadata.load();
         let metadata = metadata.as_ref().context("torrent is not resolved")?;
@@ -819,10 +815,6 @@ impl ManagedTorrent {
                 anyhow::bail!("only_files contains invalid value {f}")
             }
         }
-
-        // if live, need to update chunk tracker
-        // - if already finished: need to pause, then unpause (to reopen files etc)
-        // if paused, need to update chunk tracker
 
         let mut g = self.locked.write();
         match &mut g.state {
