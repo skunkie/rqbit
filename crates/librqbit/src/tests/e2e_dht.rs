@@ -203,3 +203,51 @@ async fn torrents_added_after_set_dht_search_through_it() -> anyhow::Result<()> 
     node_task.abort();
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn suspended_network_does_not_answer_dht_until_current_owner_reopens() -> anyhow::Result<()> {
+    for persistent in [false, true] {
+        check_suspension(persistent).await?;
+    }
+    Ok(())
+}
+
+async fn check_suspension(persistent: bool) -> anyhow::Result<()> {
+    let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let dir = TempDir::new()?;
+    let mut dht = bootstrapping_from(silent.local_addr()?);
+    if persistent {
+        dht.persistence = Some(dht::DhtPersistenceConfig {
+            config_filename: Some(dir.path().join("dht.json")),
+            ..Default::default()
+        });
+    }
+    let mut config = options(false, Some(dht));
+    let gate = std::sync::Arc::new(librqbit_core::spawn_utils::NetworkGate::default());
+    config.network_gate = Some(gate.clone());
+    let session = Session::new_with_opts(dir.path().into(), config).await?;
+    let port = session.get_dht().unwrap().listen_addr().port();
+    let initially_blocked = !answers_ping(port, Duration::from_millis(250)).await;
+    let first = gate.close();
+    assert!(gate.open(first));
+    let reachable = answers_ping(port, Duration::from_secs(3)).await;
+    let second = gate.close();
+    timeout(Duration::from_secs(5), gate.wait_drained())
+        .await
+        .context("DHT admission did not drain")?;
+    let stale = gate.open(first);
+    let answered_while_closed = answers_ping(port, Duration::from_millis(250)).await;
+    assert!(gate.open(second));
+    let resumed = answers_ping(port, Duration::from_secs(3)).await;
+    gate.close();
+    timeout(Duration::from_secs(5), session.stop())
+        .await
+        .context("gated DHT session did not stop")?;
+    assert!(initially_blocked && reachable && resumed);
+    assert!(
+        !answered_while_closed,
+        "DHT answered while admission was closed"
+    );
+    assert!(!stale, "a stale revision reopened admission");
+    Ok(())
+}

@@ -260,6 +260,7 @@ impl Drop for TransactionIdGuard<'_> {
 impl UdpTrackerClient {
     pub async fn new(
         cancel_token: CancellationToken,
+        gate: Option<Arc<librqbit_core::spawn_utils::NetworkGate>>,
         bind_device: Option<&BindDevice>,
     ) -> anyhow::Result<Self> {
         let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
@@ -281,7 +282,7 @@ impl UdpTrackerClient {
 
         spawn_with_cancel(debug_span!("udp_tracker"), "udp_tracker", cancel_token, {
             let client = client.clone();
-            async move { client.run().await }
+            librqbit_core::spawn_utils::NetworkGate::run(gate, async move { client.run().await })
         });
 
         Ok(client)

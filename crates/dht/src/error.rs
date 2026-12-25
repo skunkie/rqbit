@@ -27,6 +27,9 @@ pub enum Error {
     #[error("no successful lookups, {errors} errors")]
     NoSuccessfulLookups { errors: usize },
 
+    #[error("DHT send queue is full")]
+    SendQueueFull,
+
     #[error("dht is dead")]
     DhtDead,
 

@@ -182,6 +182,52 @@ async fn private_uploads_never_announce_to_extras() -> anyhow::Result<()> {
     verify_private_upload(true, true).await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unavailable_udp_is_skipped_on_private_start_and_resume() -> anyhow::Result<()> {
+    let mut http = Tracker::start(None, None).await?;
+    let bytes = fixture(
+        true,
+        &Url::parse("udp://127.0.0.1:9/announce")?,
+        Some(&http.url),
+    );
+    let dir = tempfile::tempdir()?;
+    let gate = Arc::new(librqbit_core::spawn_utils::NetworkGate::default());
+    assert!(gate.open(gate.close()));
+    let session = Session::new_with_opts(
+        dir.path().into(),
+        SessionOptions {
+            no_udp_client: true,
+            network_gate: Some(gate.clone()),
+            ..local_session()
+        },
+    )
+    .await?;
+    let result = async {
+        let handle = session.add_torrent(AddTorrent::from_bytes(bytes), None)
+            .await?.into_handle().context("private upload was not added")?;
+        http.next_announce().await?;
+        let live = handle.live().context("torrent is live")?;
+        let token = live.workers.token();
+        let paused = session.pause(&handle);
+        tokio::pin!(paused);
+        tokio::select! {
+            biased;
+            result = &mut paused => anyhow::bail!("pause returned with a worker still active: {result:?}"),
+            cancelled = timeout(TIMEOUT, live.wait_for_cancellation()) => cancelled?,
+        }
+        ensure!(live.workers.is_closed());
+        drop(token);
+        timeout(TIMEOUT, paused).await??;
+        session.unpause(&handle).await?;
+        http.next_announce().await?;
+        anyhow::Ok(())
+    }.await;
+    gate.close();
+    timeout(TIMEOUT, session.stop()).await?;
+    http.stop().await?;
+    result
+}
+
 async fn verify_private_upload(
     include_torrent_extra: bool,
     include_fallback: bool,

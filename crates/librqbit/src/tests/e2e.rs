@@ -380,6 +380,7 @@ async fn _test_e2e_download(mode: ListenerMode, drop_checks: &DropChecks) {
 
 mod local {
     mod lifecycle;
+    mod network_admission;
     mod persistence;
     mod tracker_privacy;
 

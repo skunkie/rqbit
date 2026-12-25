@@ -108,6 +108,7 @@ impl PersistentDht {
         bootstrap_addrs: Option<Vec<String>>,
         cancellation_token: Option<CancellationToken>,
         bind_device: Option<&'a BindDevice>,
+        network_gate: Option<std::sync::Arc<librqbit_core::spawn_utils::NetworkGate>>,
     ) -> BoxFuture<'a, anyhow::Result<Dht>> {
         async move {
             let config_filename = match persistence_config.config_filename {
@@ -161,6 +162,7 @@ impl PersistentDht {
             let peer_id = routing_table.as_ref().map(|r| r.id());
 
             let dht_config = DhtConfig {
+                network_gate,
                 peer_id,
                 bootstrap_addrs,
                 routing_table,

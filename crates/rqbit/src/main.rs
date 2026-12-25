@@ -643,6 +643,7 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
     };
 
     let mut sopts = SessionOptions {
+        network_gate: None,
         dht,
         // This will be overridden by "server start" below if needed.
         persistence: None,

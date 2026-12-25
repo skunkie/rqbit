@@ -380,7 +380,10 @@ impl TorrentStateLive {
                 self.workers
                     .track_future(librqbit_core::spawn_utils::with_torrent_workers(
                         self.workers.clone(),
-                        fut,
+                        librqbit_core::spawn_utils::NetworkGate::run(
+                            session.network_gate.clone(),
+                            fut,
+                        ),
                     )),
             ),
             None => spawn_with_cancel(span, name, self.cancellation_token.clone(), fut),

@@ -24,9 +24,34 @@ use url::Url;
 use crate::tracker_comms_http;
 use crate::tracker_comms_udp;
 use crate::tracker_comms_udp::UdpTrackerClient;
-use librqbit_core::hash_id::Id20;
+use librqbit_core::{hash_id::Id20, spawn_utils::NetworkGate};
 
 const MIN_HTTP_ANNOUNCE_INTERVAL: Duration = Duration::from_secs(5);
+
+// Covers large noncompact peer lists. Check decoded chunks as well as
+// Content-Length because trackers can stream or compress their replies.
+const MAX_TRACKER_RESPONSE: usize = 1024 * 1024;
+
+async fn read_announce(mut response: reqwest::Response) -> anyhow::Result<Vec<u8>> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_TRACKER_RESPONSE as u64)
+    {
+        bail!("tracker response exceeds size limit");
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)?
+    {
+        if chunk.len() > MAX_TRACKER_RESPONSE - body.len() {
+            bail!("tracker response exceeds size limit");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
 
 pub struct TrackerComms {
     info_hash: Id20,
@@ -37,6 +62,7 @@ pub struct TrackerComms {
     // This MUST be set as trackers don't work with 0 port.
     announce_port: u16,
     reqwest_client: reqwest::Client,
+    gate: Option<Arc<NetworkGate>>,
     key: u32,
 }
 
@@ -85,14 +111,14 @@ impl TorrentStatsProvider for () {
 type Sender = tokio::sync::mpsc::Sender<SocketAddr>;
 
 enum SupportedTracker {
-    Udp(Url),
+    Udp(Url, UdpTrackerClient),
     Http(Url),
 }
 
 impl std::fmt::Debug for SupportedTracker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            SupportedTracker::Udp(u) => std::fmt::Display::fmt(u, f),
+            SupportedTracker::Udp(u, _) => std::fmt::Display::fmt(u, f),
             SupportedTracker::Http(u) => std::fmt::Display::fmt(u, f),
         }
     }
@@ -105,6 +131,7 @@ enum UdpTrackerResolveResult {
 }
 
 async fn udp_tracker_to_socket_addrs(
+    gate: Option<&Arc<NetworkGate>>,
     host: url::Host<&str>,
     port: u16,
 ) -> anyhow::Result<UdpTrackerResolveResult> {
@@ -114,10 +141,18 @@ async fn udp_tracker_to_socket_addrs(
 
             let mut v4: Option<SocketAddrV4> = None;
             let mut v6: Option<SocketAddrV6> = None;
-            for addr in tokio::net::lookup_host((name, port))
-                .await
-                .with_context(|| format!("error looking up hostname {name}"))?
-            {
+            let addresses = if let Some(gate) = gate {
+                let resolver = gate.clone();
+                let host = name.to_owned();
+                NetworkGate::transport(
+                    Some(gate),
+                    async move { resolver.resolve(&host, port).await },
+                )
+                .await??
+            } else {
+                tokio::net::lookup_host((name, port)).await?.collect()
+            };
+            for addr in addresses {
                 match (v4, v6, addr) {
                     (None, _, SocketAddr::V4(addr)) => v4 = Some(addr),
                     (_, None, SocketAddr::V6(addr)) => v6 = Some(addr),
@@ -150,13 +185,16 @@ impl TrackerComms {
         force_interval: Option<Duration>,
         announce_port: u16,
         reqwest_client: reqwest::Client,
-        udp_client: UdpTrackerClient,
+        udp_client: Option<UdpTrackerClient>,
+        gate: Option<Arc<NetworkGate>>,
     ) -> Option<BoxStream<'static, SocketAddr>> {
         let trackers = trackers
             .into_iter()
             .filter_map(|t| match t.scheme() {
                 "http" | "https" => Some(SupportedTracker::Http(t)),
-                "udp" => Some(SupportedTracker::Udp(t)),
+                "udp" => udp_client
+                    .clone()
+                    .map(|client| SupportedTracker::Udp(t, client)),
                 _ => {
                     debug!(scheme = t.scheme(), "unsupported tracker URL scheme");
                     None
@@ -170,7 +208,8 @@ impl TrackerComms {
 
         trace!(count = trackers.len(), "starting tracker discovery");
 
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<SocketAddr>(16);
+        let (tx, mut rx) =
+            tokio::sync::mpsc::channel::<SocketAddr>(if gate.is_some() { 256 } else { 16 });
 
         let s = async_stream::stream! {
             use futures::StreamExt;
@@ -182,11 +221,12 @@ impl TrackerComms {
                 tx,
                 announce_port,
                 reqwest_client,
+                gate,
                 key: rand::random(),
             });
             let mut futures = FuturesUnordered::new();
             for tracker in trackers {
-                futures.push(comms.add_tracker(tracker, &udp_client))
+                futures.push(comms.add_tracker(tracker))
             }
             while !(futures.is_empty()) {
                 tokio::select! {
@@ -210,16 +250,15 @@ impl TrackerComms {
     fn add_tracker(
         &self,
         url: SupportedTracker,
-        client: &UdpTrackerClient,
     ) -> Either<
         impl std::future::Future<Output = anyhow::Result<()>> + '_ + Send,
         impl std::future::Future<Output = anyhow::Result<()>> + '_ + Send,
     > {
         let info_hash = self.info_hash;
         match url {
-            SupportedTracker::Udp(url) => {
+            SupportedTracker::Udp(url, client) => {
                 let span = debug_span!(parent: None, "udp_tracker", host = url.host_str(), port = url.port(), info_hash = ?info_hash);
-                self.task_single_tracker_monitor_udp(url, client.clone())
+                self.task_single_tracker_monitor_udp(url, client)
                     .instrument(span)
                     .right_future()
             }
@@ -294,36 +333,56 @@ impl TrackerComms {
         }
         url.set_query(Some(&queries));
 
-        let response: reqwest::Response = self
-            .reqwest_client
-            .get(url)
-            .send()
-            .await
-            .map_err(reqwest::Error::without_url)?;
-        if !response.status().is_success() {
-            anyhow::bail!("tracker responded with {:?}", response.status());
-        }
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(reqwest::Error::without_url)?;
-        if bencode::from_bytes_with_rest::<tracker_comms_http::TrackerError>(&bytes).is_ok() {
-            // A tracker can echo a passkey from the request in its failure text.
-            bail!("tracker returned a failure response");
-        }
-        let response = bencode::from_bytes_with_rest::<tracker_comms_http::TrackerResponse>(&bytes)
-            .map_err(|e| e.into_kind())?
-            .0;
+        Self::fetch_peers(
+            self.gate.as_ref(),
+            self.reqwest_client.get(url),
+            self.tx.clone(),
+        )
+        .await
+    }
 
-        for peer in response.iter_peers() {
-            self.tx.send(peer).await?;
-        }
-        let interval = Duration::from_secs(
-            response
-                .interval
-                .max(response.min_interval.unwrap_or_default()),
-        );
-        Ok(interval.max(MIN_HTTP_ANNOUNCE_INTERVAL))
+    async fn fetch_peers(
+        gate: Option<&Arc<NetworkGate>>,
+        request: reqwest::RequestBuilder,
+        tx: tokio::sync::mpsc::Sender<SocketAddr>,
+    ) -> anyhow::Result<Duration> {
+        let bounded = gate.is_some();
+        NetworkGate::transport(gate, async move {
+            let response = request.send().await.map_err(reqwest::Error::without_url)?;
+            if !response.status().is_success() {
+                anyhow::bail!("tracker responded with {:?}", response.status());
+            }
+            let bytes = read_announce(response).await?;
+            if bencode::from_bytes_with_rest::<tracker_comms_http::TrackerError>(&bytes).is_ok() {
+                // A tracker can echo a passkey from the request in its failure text.
+                bail!("tracker returned a failure response");
+            }
+            let response =
+                bencode::from_bytes_with_rest::<tracker_comms_http::TrackerResponse>(&bytes)
+                    .map_err(|e| e.into_kind())?
+                    .0;
+
+            for peer in response.iter_peers() {
+                // Gated requests retain the transport slot through decoding.
+                // Never strand a response in an unpolled discovery stream.
+                if bounded {
+                    match tx.try_send(peer) {
+                        Ok(()) => {}
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => break,
+                        Err(e) => return Err(e.into()),
+                    }
+                } else {
+                    tx.send(peer).await?;
+                }
+            }
+            let interval = Duration::from_secs(
+                response
+                    .interval
+                    .max(response.min_interval.unwrap_or_default()),
+            );
+            Ok(interval.max(MIN_HTTP_ANNOUNCE_INTERVAL))
+        })
+        .await?
     }
 
     async fn task_single_tracker_monitor_udp(
@@ -349,7 +408,7 @@ impl TrackerComms {
 
             // This should retry forever until the addrs are resolved.
             let addrs = (async || {
-                udp_tracker_to_socket_addrs(host.clone(), port)
+                udp_tracker_to_socket_addrs(self.gate.as_ref(), host.clone(), port)
                     .instrument(trace_span!("resolve", ?host))
                     .await
                     .or_else(|err| prev_addrs.ok_or(err))
@@ -427,7 +486,7 @@ impl TrackerComms {
             port: self.announce_port,
         };
 
-        match client.announce(addr, request).await {
+        match NetworkGate::run(self.gate.clone(), client.announce(addr, request)).await {
             Ok(response) => {
                 trace!(len = response.addrs.len(), "received announce response");
                 for addr in response.addrs {
@@ -443,4 +502,111 @@ impl TrackerComms {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn tracker_body_limit_checks_headers_and_streamed_bytes() -> anyhow::Result<()> {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        time::timeout,
+    };
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/announce", listener.local_addr()?);
+    for declared in [false, true] {
+        for size in [MAX_TRACKER_RESPONSE, MAX_TRACKER_RESPONSE + 1] {
+            let serve = async {
+                let (mut stream, _) = listener.accept().await?;
+                let mut request = [0; 4096];
+                let _ = stream.read(&mut request).await?;
+                let header = if declared {
+                    format!("Content-Length: {size}\r\n\r\n")
+                } else {
+                    format!("Transfer-Encoding: chunked\r\n\r\n{size:x}\r\n")
+                };
+                stream
+                    .write_all(
+                        format!("HTTP/1.1 200 OK\r\nConnection: close\r\n{header}").as_bytes(),
+                    )
+                    .await?;
+                if declared && size > MAX_TRACKER_RESPONSE {
+                    // A rejected length must not wait for body data.
+                    let mut byte = [0; 1];
+                    let _ = stream.read(&mut byte).await;
+                } else {
+                    stream.write_all(&vec![1; size]).await?;
+                    if !declared {
+                        stream.write_all(b"\r\n0\r\n\r\n").await?;
+                    }
+                }
+                anyhow::Ok(())
+            };
+            let fetch = async {
+                let response = client.get(&url).send().await?;
+                let body = read_announce(response).await;
+                if size == MAX_TRACKER_RESPONSE {
+                    assert_eq!(body?.len(), size);
+                } else {
+                    assert!(body.is_err());
+                }
+                anyhow::Ok(())
+            };
+            timeout(Duration::from_secs(5), async {
+                tokio::try_join!(serve, fetch)
+            })
+            .await??;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn full_peer_queue_releases_http_capacity_for_another_lookup() -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let gate = Arc::new(NetworkGate::default());
+    assert!(gate.open(gate.close()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/announce", listener.local_addr()?);
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    let (tx, _stalled) = tokio::sync::mpsc::channel(1);
+    let (other, mut next) = tokio::sync::mpsc::channel(1);
+    let serve = async {
+        for _ in 0..10 {
+            let (mut socket, _) = listener.accept().await?;
+            let mut request = [0; 4096];
+            let mut len = 0;
+            while !request[..len].ends_with(b"\r\n\r\n") {
+                let n = socket.read(&mut request[len..]).await?;
+                anyhow::ensure!(n > 0);
+                len += n;
+            }
+            let body = b"d8:intervali60e5:peers6:abcdefe";
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await?;
+            socket.write_all(body).await?;
+        }
+        anyhow::Ok(())
+    };
+    let read = async {
+        for _ in 0..9 {
+            TrackerComms::fetch_peers(Some(&gate), client.get(&url), tx.clone()).await?;
+        }
+        TrackerComms::fetch_peers(Some(&gate), client.get(&url), other).await?;
+        assert!(next.recv().await.is_some());
+        anyhow::Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(serve, read)
+    })
+    .await??;
+    Ok(())
 }

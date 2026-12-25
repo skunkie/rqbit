@@ -104,10 +104,22 @@ fn tracker_key(url: &url::Url) -> String {
     }
 }
 
-fn supported_tracker(url: &url::Url) -> bool {
+struct GatedResolver(Arc<librqbit_core::spawn_utils::NetworkGate>);
+
+impl reqwest::dns::Resolve for GatedResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let gate = self.0.clone();
+        Box::pin(async move {
+            let addresses = gate.resolve(name.as_str(), 0).await?;
+            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+fn supported_tracker(url: &url::Url, udp_available: bool) -> bool {
     match url.scheme() {
         "http" | "https" => url.has_host(),
-        "udp" => url.has_host() && url.port().is_some_and(|port| port != 0),
+        "udp" => udp_available && url.has_host() && url.port().is_some_and(|port| port != 0),
         _ => false,
     }
 }
@@ -170,7 +182,8 @@ pub struct Session {
     pub(crate) connector: Arc<StreamConnector>,
     reqwest_client: reqwest::Client,
     http_tracker_client: reqwest::Client,
-    udp_tracker_client: UdpTrackerClient,
+    udp_tracker_client: Option<UdpTrackerClient>,
+    pub(crate) network_gate: Option<Arc<librqbit_core::spawn_utils::NetworkGate>>,
     disable_trackers: bool,
 
     // Lifecycle management
@@ -289,6 +302,7 @@ fn compute_only_files(
 
 /// Starts a DHT that runs until `token` is cancelled.
 async fn start_dht(
+    network_gate: Option<Arc<librqbit_core::spawn_utils::NetworkGate>>,
     config: DhtSessionConfig,
     ipv4_only: bool,
     bind_device: Option<&BindDevice>,
@@ -302,12 +316,14 @@ async fn start_dht(
             config.bootstrap_addrs,
             Some(token),
             bind_device,
+            network_gate,
         )
         .await
         .context("error initializing persistent DHT")
     } else {
         let listen_addr = dht_listen_addr(config.port, None, ipv4_only);
         DhtBuilder::with_config(DhtConfig {
+            network_gate,
             bootstrap_addrs: config.bootstrap_addrs,
             cancellation_token: Some(token),
             bind_device,
@@ -532,6 +548,17 @@ impl Default for DhtSessionConfig {
 }
 
 pub struct SessionOptions {
+    #[cfg(test)]
+    pub(crate) no_udp_client: bool,
+    /// Control peer and discovery traffic with a shared admission gate.
+    /// Install a resolver on the gate for hostnames. Restore requires local
+    /// metadata because startup cannot wait for permission to resolve magnets.
+    ///
+    /// Gated sessions require TCP and disable local service discovery. They
+    /// reject incoming listeners, proxies, IP list URLs and PostgreSQL persistence.
+    /// Add torrents from bytes or magnets. Direct HTTP and HTTPS torrent URLs
+    /// are rejected even when the gate is open.
+    pub network_gate: Option<Arc<librqbit_core::spawn_utils::NetworkGate>>,
     /// DHT configuration. Set to None to disable DHT entirely.
     /// Defaults to DHT enabled with persistence.
     pub dht: Option<DhtSessionConfig>,
@@ -603,6 +630,9 @@ impl Default for SessionOptions {
         Self {
             dht: Some(DhtSessionConfig::default()),
             bind_device_name: None,
+            network_gate: None,
+            #[cfg(test)]
+            no_udp_client: false,
             disable_trackers: false,
             fastresume: false,
             persistence: None,
@@ -707,6 +737,19 @@ impl Session {
         // while the session is created; the scope tracks them.
         let tasks = TaskTracker::new();
         tracked(tasks.clone(), async move {
+            if opts.network_gate.is_some() {
+                // Reject unsupported paths before starting any sockets or workers.
+                #[cfg(feature = "postgres")]
+                anyhow::ensure!(
+                    !matches!(&opts.persistence, Some(SessionPersistenceConfig::Postgres { .. })),
+                    "gated sessions cannot use PostgreSQL persistence"
+                );
+                anyhow::ensure!(opts.listen.is_none(), "gated sessions cannot accept incoming peers");
+                anyhow::ensure!(opts.blocklist_url.is_none() && opts.allowlist_url.is_none(), "gated sessions cannot fetch IP lists");
+                anyhow::ensure!(opts.connect.as_ref().is_none_or(|c| c.proxy_url.is_none()), "gated sessions cannot use a proxy");
+                anyhow::ensure!(opts.connect.as_ref().is_none_or(|c| c.enable_tcp), "gated sessions require TCP");
+                opts.disable_local_service_discovery = true;
+            }
             let peer_id = opts
                 .peer_id
                 .unwrap_or_else(|| generate_azereus_style(*b"rQ", crate_version!()));
@@ -714,6 +757,7 @@ impl Session {
             // Workers can start before construction finishes. Cancel them on
             // every error or dropped startup future, including during restore.
             let startup = token.clone().drop_guard();
+            opts.network_gate = opts.network_gate.map(|gate| Arc::new(gate.for_session(token.clone())));
 
             #[cfg(feature = "disable-upload")]
             if opts.disable_upload {
@@ -746,6 +790,7 @@ impl Session {
             let dht = match opts.dht.take() {
                 Some(dht_config) => Some(
                     start_dht(
+                        opts.network_gate.clone(),
                         dht_config,
                         opts.ipv4_only,
                         bind_device.as_ref(),
@@ -847,9 +892,13 @@ impl Session {
                 .build()
                 .context("error building HTTP(S) client")?;
             // An announce URL can carry credentials in its path or query.
-            let http_tracker_client = http_client_builder()?
-                .referer(false)
-                .build()
+            let mut tracker_builder = http_client_builder()?.referer(false);
+            if let Some(gate) = &opts.network_gate {
+                tracker_builder = tracker_builder.no_proxy().dns_resolver(GatedResolver(gate.clone()));
+                // An isolated request cannot lend its driver to a later runtime.
+                tracker_builder = tracker_builder.pool_max_idle_per_host(0).timeout(Duration::from_secs(30));
+            }
+            let http_tracker_client = tracker_builder.build()
                 .context("error building HTTP(S) tracker client")?;
 
             let stream_connector = Arc::new(
@@ -886,9 +935,21 @@ impl Session {
                 None
             };
 
-            let udp_tracker_client = UdpTrackerClient::new(token.clone(), bind_device.as_ref())
-                .await
-                .context("error creating UDP tracker client")?;
+            let udp_tracker_client = match UdpTrackerClient::new(
+                token.clone(),
+                opts.network_gate.clone(),
+                bind_device.as_ref(),
+            ).await {
+                Ok(client) => Some(client),
+                Err(_) if opts.network_gate.is_some() && bind_device.is_some() => {
+                    warn!("UDP tracker binding unavailable; leaving UDP trackers disabled");
+                    None
+                }
+                Err(error) => return Err(error.context("error creating UDP tracker client")),
+            };
+
+            #[cfg(test)]
+            let udp_tracker_client = udp_tracker_client.filter(|_| !opts.no_udp_client);
 
             let lsd = {
                 if opts.disable_local_service_discovery {
@@ -931,6 +992,7 @@ impl Session {
                 // Restored checks cannot mutate storage until startup succeeds.
                 concurrent_initialize_semaphore: Arc::new(tokio::sync::Semaphore::new(0)),
                 udp_tracker_client,
+                network_gate: opts.network_gate,
                 ratelimits: Limits::new(opts.ratelimits),
                 ipv4_only: opts.ipv4_only,
                 trackers: watch::Sender::new(opts.trackers),
@@ -1024,6 +1086,12 @@ impl Session {
                                             continue;
                                         }
                                     };
+                                    // Gated callers may not open admission until construction
+                                    // returns. Never resolve a missing sidecar during startup.
+                                    anyhow::ensure!(
+                                        session.network_gate.is_none() || !matches!(add_torrent, AddTorrent::Url(_)),
+                                        "cannot restore torrent {id} without local metadata in a gated session"
+                                    );
                                     opts.preferred_id = Some(id);
                                     if repair {
                                         repairs.push(id);
@@ -1219,6 +1287,7 @@ impl Session {
         let dht = tracked(
             self.tasks.clone(),
             start_dht(
+                self.network_gate.clone(),
                 config,
                 self.ipv4_only,
                 self.bind_device.as_ref(),
@@ -1365,6 +1434,10 @@ impl Session {
                         AddTorrent::Url(url)
                             if url.starts_with("http://") || url.starts_with("https://") =>
                         {
+                            anyhow::ensure!(
+                                self.network_gate.is_none(),
+                                "gated sessions require torrent bytes or a magnet"
+                            );
                             torrent_from_url(&self.reqwest_client, &url).await?
                         }
                         AddTorrent::Url(url) => {
@@ -1652,7 +1725,7 @@ impl Session {
             let private_tracker = if privacy == TorrentPrivacy::Private {
                 trackers
                     .iter()
-                    .find(|tracker| supported_tracker(tracker))
+                    .find(|tracker| supported_tracker(tracker, self.udp_tracker_client.is_some()))
                     .cloned()
             } else {
                 None
@@ -1941,7 +2014,8 @@ impl Session {
         };
 
         if privacy == TorrentPrivacy::Private {
-            trackers.retain(supported_tracker);
+            trackers
+                .retain(|tracker| supported_tracker(tracker, self.udp_tracker_client.is_some()));
             if trackers.len() > 1 {
                 warn!(?info_hash, "using only the first supported private tracker");
                 trackers.truncate(1);
@@ -2070,6 +2144,7 @@ impl Session {
             self.announce_port().unwrap_or(4240),
             self.http_tracker_client.clone(),
             self.udp_tracker_client.clone(),
+            self.network_gate.clone(),
         )
     }
 
@@ -2105,8 +2180,12 @@ impl Session {
         guard: tokio::sync::OwnedMutexGuard<()>,
         handle: &ManagedTorrentHandle,
         paused: bool,
+        drain: bool,
     ) -> anyhow::Result<()> {
         let Some(commit) = commit else {
+            if drain {
+                handle.workers.wait().await;
+            }
             return self.ensure_running();
         };
         let update = MetadataUpdate {
@@ -2115,9 +2194,13 @@ impl Session {
             is_paused: paused,
             only_files: handle.only_files(),
         };
+        let workers = handle.workers.clone();
         commit
             .spawn(move |store| async move {
                 let _guard = guard;
+                if drain {
+                    workers.wait().await;
+                }
                 // The runtime change has already taken effect. Reporting a
                 // failed resume here would invite a retry on a live torrent.
                 if let Err(error) = store.update_metadata(update).await {
@@ -2166,8 +2249,15 @@ impl Session {
     pub async fn pause(&self, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
         let guard = self.lock_for_update(handle).await?;
         let commit = self.admit_commit()?;
-        handle.begin_pause()?;
-        self.finish_update(commit, guard, handle, true).await
+        if let Err(error) = handle.begin_pause() {
+            drop(commit);
+            if self.network_gate.is_some() {
+                handle.workers.wait().await;
+            }
+            return Err(error);
+        }
+        self.finish_update(commit, guard, handle, true, self.network_gate.is_some())
+            .await
     }
 
     /// Resume this torrent.
@@ -2180,7 +2270,8 @@ impl Session {
         tracked(self.tasks.clone(), async {
             let peer_rx = self.make_peer_rx_managed_torrent(handle, true);
             handle.start(peer_rx, false)?;
-            self.finish_update(commit, guard, handle, false).await
+            self.finish_update(commit, guard, handle, false, false)
+                .await
         })
         .await
     }
@@ -2198,7 +2289,8 @@ impl Session {
         let paused = handle.is_paused();
         let commit = self.admit_commit()?;
         handle.update_only_files(only_files)?;
-        self.finish_update(commit, guard, handle, paused).await
+        self.finish_update(commit, guard, handle, paused, false)
+            .await
     }
 
     pub fn listen_addr(&self) -> Option<SocketAddr> {
@@ -2215,7 +2307,7 @@ impl Session {
     }
 
     // The caller may stop polling its add future. Let the session drive
-    // cancellation and join the lookup even when the caller is idle.
+    // cancellation and join the lookup, even while admission is closed.
     async fn lookup_magnet(
         self: &Arc<Self>,
         info_hash: Id20,
@@ -2224,11 +2316,14 @@ impl Session {
         peer_opts: Option<PeerConnectionOptions>,
         owner: TaskTracker,
     ) -> anyhow::Result<ResolveMagnetResult> {
-        use librqbit_core::spawn_utils::with_torrent_workers;
+        use librqbit_core::spawn_utils::{NetworkGate, with_torrent_workers};
         use tokio_util::task::AbortOnDropHandle;
         let session = self.clone();
         let task = owner.track_future(with_torrent_workers(owner.clone(), async move {
-            let lookup = session.resolve_magnet(info_hash, peer_rx, &trackers, peer_opts);
+            let lookup = NetworkGate::run(
+                session.network_gate.clone(),
+                session.resolve_magnet(info_hash, peer_rx, &trackers, peer_opts),
+            );
             tokio::select! {
                 biased;
                 _ = session.cancellation_token.cancelled() => bail!("session stopped"),
@@ -2452,4 +2547,63 @@ mod tests {
         assert_eq!(parsed.info, generated_parsed.info);
         assert_eq!(parsed_trackers, get_trackers(&generated_parsed));
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn gated_sessions_do_not_start_ungated_transports() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/test", listener.local_addr()?);
+    let options = || SessionOptions {
+        network_gate: Some(Arc::default()),
+        dht: None,
+        ..Default::default()
+    };
+    for opts in [
+        SessionOptions {
+            listen: Some(ListenerOptions::default()),
+            ..options()
+        },
+        SessionOptions {
+            blocklist_url: Some(url.clone()),
+            ..options()
+        },
+        SessionOptions {
+            allowlist_url: Some(url.clone()),
+            ..options()
+        },
+        SessionOptions {
+            connect: Some(ConnectionOptions {
+                proxy_url: Some("socks5://127.0.0.1:9".into()),
+                ..Default::default()
+            }),
+            ..options()
+        },
+    ] {
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            Session::new_with_opts(dir.path().into(), opts),
+        )
+        .await?;
+        if let Ok(session) = result {
+            session.stop().await;
+            bail!("accepted a transport outside the gate");
+        }
+    }
+    let session = Session::new_with_opts(dir.path().into(), options()).await?;
+    assert!(session.lsd.is_none());
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        session.add_torrent(AddTorrent::from_url(url), None),
+    )
+    .await;
+    session.stop().await;
+    assert!(result?.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
 }

@@ -5,7 +5,7 @@ use std::{
     str::FromStr,
     sync::{
         Arc,
-        atomic::{AtomicU16, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     task::Poll,
     time::{Duration, Instant},
@@ -33,13 +33,13 @@ use librqbit_core::{
     crate_version,
     hash_id::Id20,
     peer_id::generate_azereus_style,
-    spawn_utils::{spawn, spawn_with_cancel},
+    spawn_utils::{NetworkGate, spawn_with_cancel},
 };
 use librqbit_dualstack_sockets::{BindDevice, BindOpts, UdpSocket};
 use parking_lot::RwLock;
 
 use serde::Serialize;
-use tokio::sync::mpsc::{Sender, UnboundedReceiver, UnboundedSender, channel, unbounded_channel};
+use tokio::sync::mpsc::{Receiver, Sender, UnboundedSender, channel, unbounded_channel};
 
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, debug_span, error, info, trace, warn};
@@ -57,13 +57,78 @@ pub struct DhtStats {
     pub routing_table_size_v6: usize,
 }
 
+// Only the low 16 bits go on the wire. A delayed cancellation or send
+// failure must never remove a newer request after that ID wraps.
+struct PendingRequest<'a> {
+    dht: &'a DhtState,
+    sequence: u64,
+    addr: SocketAddr,
+}
+
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        self.dht.remove_pending(self.sequence, self.addr);
+    }
+}
+
 struct OutstandingRequest {
+    sequence: u64,
     done: tokio::sync::oneshot::Sender<crate::Result<ResponseOrError>>,
 }
 
+// A policy change can suspend the writer after dequeue, even while
+// send_to is waiting for socket readiness. Check each actual send poll.
+struct SendPermit {
+    // Replies and fire-and-forget announces have no waiting request.
+    request: Option<CancellationToken>,
+    deadline: tokio::time::Instant,
+    generation: Option<u64>,
+    owner: Option<UnboundedSender<SocketAddr>>,
+}
+
+impl SendPermit {
+    async fn send_if_current<T>(
+        &self,
+        gate: Option<&NetworkGate>,
+        send: impl Future<Output = T>,
+    ) -> Option<T> {
+        tokio::pin!(send);
+        let write = std::future::poll_fn(|cx| {
+            if !self.valid(gate) {
+                return Poll::Ready(None);
+            }
+            send.as_mut().poll(cx).map(Some)
+        });
+        // A stalled socket cannot wake the writer when a search ends.
+        // Replies have no owner, but share the same queue and send bound.
+        let revoked = async {
+            if let Some(cancel) = &self.request {
+                cancel.cancelled().await;
+            } else if let Some(owner) = &self.owner {
+                owner.closed().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = revoked => None,
+            _ = tokio::time::sleep_until(self.deadline) => None,
+            result = write => result,
+        }
+    }
+
+    fn valid(&self, gate: Option<&NetworkGate>) -> bool {
+        tokio::time::Instant::now() < self.deadline
+            && self.generation == gate.map(NetworkGate::generation)
+            && !self.owner.as_ref().is_some_and(|owner| owner.is_closed())
+    }
+}
+
 pub struct WorkerSendRequest {
+    permit: SendPermit,
     // If this is set, we are tracking the response in inflight_by_transaction_id
-    our_tid: Option<u16>,
+    our_tid: Option<u64>,
     message: Message<ByteBufOwned>,
     addr: SocketAddr,
 }
@@ -150,7 +215,8 @@ impl RecursiveRequestCallbacks for RecursiveRequestCallbacksGetPeers {
             addr,
         );
 
-        let _ = req.dht.worker_sender.send(WorkerSendRequest {
+        let _ = req.dht.worker_sender.try_send(WorkerSendRequest {
+            permit: req.dht.permit(Some(req.peer_tx.clone())),
             our_tid: Some(tid),
             message,
             addr,
@@ -343,10 +409,11 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
         is_v4: bool,
     ) -> tokio::task::JoinHandle<()> {
         let this = self.clone();
-        spawn(
+        spawn_with_cancel(
             debug_span!(parent: None, "get_peers", is_v4, info_hash = format!("{:?}", self.info_hash)),
             "get_peers",
-            async move {
+            self.dht.cancellation_token.clone(),
+            NetworkGate::run(self.dht.network_gate.clone(), async move {
                 let this = &this;
                 // Looper adds root nodes to the queue every 60 seconds.
                 let looper = {
@@ -385,14 +452,9 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
                         r = &mut looper => {
                             return r
                         }
-                        // A stopped DHT sends nothing, so end the stream
-                        // rather than keep querying a closed worker.
-                        _ = this.dht.cancellation_token.cancelled() => {
-                            return Ok(())
-                        }
                     }
                 }
-            },
+            }),
         )
     }
 
@@ -434,7 +496,11 @@ impl<C: RecursiveRequestCallbacks> RecursiveRequest<C> {
 
         let response = self
             .dht
-            .request(self.request.clone(), addr)
+            .request(
+                self.request.clone(),
+                addr,
+                matches!(self.request, Request::GetPeers(_)).then(|| self.peer_tx.clone()),
+            )
             .await
             .inspect(|r| {
                 self.mark_node_responded(addr, r);
@@ -578,7 +644,7 @@ impl<C: RecursiveRequestCallbacks> RecursiveRequest<C> {
 
 pub struct DhtState {
     id: Id20,
-    next_transaction_id: AtomicU16,
+    next_transaction_id: AtomicU64,
 
     // Created requests: (transaction_id, addr) => Requests.
     // If we get a response, it gets removed from here.
@@ -591,7 +657,8 @@ pub struct DhtState {
     // Sending requests to the worker.
     rate_limiter: RateLimiter,
     // This is to send raw messages
-    worker_sender: UnboundedSender<WorkerSendRequest>,
+    worker_sender: Sender<WorkerSendRequest>,
+    network_gate: Option<Arc<NetworkGate>>,
 
     cancellation_token: CancellationToken,
 
@@ -601,7 +668,7 @@ pub struct DhtState {
 impl DhtState {
     fn new_internal(
         id: Id20,
-        sender: UnboundedSender<WorkerSendRequest>,
+        sender: Sender<WorkerSendRequest>,
         routing_table_v4: Option<RoutingTable>,
         routing_table_v6: Option<RoutingTable>,
         listen_addr: SocketAddr,
@@ -612,11 +679,12 @@ impl DhtState {
         let routing_table_v6 = routing_table_v6.unwrap_or_else(|| RoutingTable::new(id, None));
         Self {
             id,
-            next_transaction_id: AtomicU16::new(0),
+            next_transaction_id: AtomicU64::new(0),
             inflight_by_transaction_id: Default::default(),
             routing_table_v4: RwLock::new(routing_table_v4),
             routing_table_v6: RwLock::new(routing_table_v6),
             worker_sender: sender,
+            network_gate: None,
             listen_addr,
             rate_limiter: make_rate_limiter(),
             peer_store,
@@ -624,42 +692,73 @@ impl DhtState {
         }
     }
 
-    async fn request(&self, request: Request, addr: SocketAddr) -> crate::Result<ResponseOrError> {
-        self.rate_limiter.acquire_one().await;
-        let (tid, message) = self.create_request(request, addr);
-        let key = (tid, addr);
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.inflight_by_transaction_id
-            .insert(key, OutstandingRequest { done: tx });
-        trace!("sending {message:?}");
-        match self.worker_sender.send(WorkerSendRequest {
-            our_tid: Some(tid),
-            message,
-            addr,
-        }) {
-            Ok(_) => {}
-            Err(_) => {
-                self.inflight_by_transaction_id.remove(&key);
-                return Err(Error::DhtDead);
-            }
-        };
-        match tokio::time::timeout(RESPONSE_TIMEOUT, rx).await {
-            Ok(Ok(r)) => r.map(|r| {
-                trace!("received {r:?}");
-                r
-            }),
-            Ok(Err(_)) => {
-                self.inflight_by_transaction_id.remove(&key);
-                Err(Error::DhtDead)
-            }
-            Err(_) => {
-                self.inflight_by_transaction_id.remove(&key);
-                Err(Error::ResponseTimeout(RESPONSE_TIMEOUT))
-            }
+    fn permit(&self, owner: Option<UnboundedSender<SocketAddr>>) -> SendPermit {
+        SendPermit {
+            request: None,
+            deadline: tokio::time::Instant::now() + RESPONSE_TIMEOUT,
+            generation: self.network_gate.as_deref().map(NetworkGate::generation),
+            owner,
         }
     }
 
-    fn create_request(&self, request: Request, addr: SocketAddr) -> (u16, Message<ByteBufOwned>) {
+    fn remove_pending(&self, sequence: u64, addr: SocketAddr) -> Option<OutstandingRequest> {
+        self.inflight_by_transaction_id
+            .remove_if(&(sequence as u16, addr), |_, request| {
+                request.sequence == sequence
+            })
+            .map(|(_, request)| request)
+    }
+
+    fn enqueue(&self, request: WorkerSendRequest) -> crate::Result<()> {
+        use tokio::sync::mpsc::error::TrySendError;
+        self.worker_sender
+            .try_send(request)
+            .map_err(|error| match error {
+                TrySendError::Full(_) => Error::SendQueueFull,
+                TrySendError::Closed(_) => Error::DhtDead,
+            })
+    }
+
+    async fn request(
+        &self,
+        request: Request,
+        addr: SocketAddr,
+        owner: Option<UnboundedSender<SocketAddr>>,
+    ) -> crate::Result<ResponseOrError> {
+        self.rate_limiter.acquire_one().await;
+        let (tid, message) = self.create_request(request, addr);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.inflight_by_transaction_id.insert(
+            (tid as u16, addr),
+            OutstandingRequest {
+                sequence: tid,
+                done: tx,
+            },
+        );
+        let _pending = PendingRequest {
+            dht: self,
+            sequence: tid,
+            addr,
+        };
+        trace!("sending {message:?}");
+        let cancel = CancellationToken::new();
+        let _cancel = cancel.clone().drop_guard();
+        let mut permit = self.permit(owner);
+        permit.request = Some(cancel);
+        let deadline = permit.deadline;
+        self.enqueue(WorkerSendRequest {
+            permit,
+            our_tid: Some(tid),
+            message,
+            addr,
+        })?;
+        tokio::time::timeout_at(deadline, rx)
+            .await
+            .map_err(|_| Error::ResponseTimeout(RESPONSE_TIMEOUT))?
+            .map_err(|_| Error::DhtDead)?
+    }
+
+    fn create_request(&self, request: Request, addr: SocketAddr) -> (u64, Message<ByteBufOwned>) {
         let transaction_id = self.next_transaction_id.fetch_add(1, Ordering::Relaxed);
         let transaction_id_buf = [(transaction_id >> 8) as u8, (transaction_id & 0xff) as u8];
 
@@ -833,14 +932,12 @@ impl DhtState {
                 self.get_table_for_addr(addr)
                     .write()
                     .mark_last_query(&req.id, now());
-                self.worker_sender
-                    .send(WorkerSendRequest {
-                        our_tid: None,
-                        message,
-                        addr,
-                    })
-                    .ok()
-                    .ok_or(Error::DhtDead)?;
+                self.enqueue(WorkerSendRequest {
+                    permit: self.permit(None),
+                    our_tid: None,
+                    message,
+                    addr,
+                })?;
                 Ok(())
             }
             MessageKind::AnnouncePeer(ann) => {
@@ -858,14 +955,12 @@ impl DhtState {
                         ..Default::default()
                     }),
                 };
-                self.worker_sender
-                    .send(WorkerSendRequest {
-                        our_tid: None,
-                        message,
-                        addr,
-                    })
-                    .ok()
-                    .ok_or(Error::DhtDead)?;
+                self.enqueue(WorkerSendRequest {
+                    permit: self.permit(None),
+                    our_tid: None,
+                    message,
+                    addr,
+                })?;
                 Ok(())
             }
             MessageKind::GetPeersRequest(req) => {
@@ -891,14 +986,12 @@ impl DhtState {
                         )),
                     }),
                 };
-                self.worker_sender
-                    .send(WorkerSendRequest {
-                        our_tid: None,
-                        message,
-                        addr,
-                    })
-                    .ok()
-                    .ok_or(Error::DhtDead)?;
+                self.enqueue(WorkerSendRequest {
+                    permit: self.permit(None),
+                    our_tid: None,
+                    message,
+                    addr,
+                })?;
                 Ok(())
             }
             MessageKind::FindNodeRequest(req) => {
@@ -920,14 +1013,12 @@ impl DhtState {
                         ..Default::default()
                     }),
                 };
-                self.worker_sender
-                    .send(WorkerSendRequest {
-                        our_tid: None,
-                        message,
-                        addr,
-                    })
-                    .ok()
-                    .ok_or(Error::DhtDead)?;
+                self.enqueue(WorkerSendRequest {
+                    permit: self.permit(None),
+                    our_tid: None,
+                    message,
+                    addr,
+                })?;
                 Ok(())
             }
             _ => unreachable!(),
@@ -996,19 +1087,34 @@ fn should_rebind(error: &io::Error) -> bool {
 }
 
 impl DhtWorker {
-    fn on_send_error(&self, tid: u16, addr: SocketAddr, err: crate::Error) {
-        if let Some((_, OutstandingRequest { done })) =
-            self.dht.inflight_by_transaction_id.remove(&(tid, addr))
-        {
+    fn on_send_error(&self, tid: u64, addr: SocketAddr, err: crate::Error) {
+        if let Some(OutstandingRequest { done, .. }) = self.dht.remove_pending(tid, addr) {
             let _ = done.send(Err(err)).is_err();
         };
     }
 
     async fn bootstrap_hostname(&self, hostname: &str) -> crate::Result<()> {
-        let addrs = tokio::net::lookup_host(hostname)
+        let addrs = if let Ok(addr) = hostname.parse::<SocketAddr>() {
+            vec![addr]
+        } else if let Some(gate) = &self.dht.network_gate {
+            let (host, port) = hostname
+                .rsplit_once(':')
+                .and_then(|(h, p)| Some((h.to_owned(), p.parse::<u16>().ok()?)))
+                .ok_or_else(|| Error::lookup(hostname, io::ErrorKind::InvalidInput.into()))?;
+            let resolver = gate.clone();
+            NetworkGate::transport(
+                Some(gate),
+                async move { resolver.resolve(&host, port).await },
+            )
             .await
-            .map_err(|err| Error::lookup(hostname, err))?
-            .collect::<Vec<_>>();
+            .and_then(std::convert::identity)
+            .map_err(|e| Error::lookup(hostname, e))?
+        } else {
+            tokio::net::lookup_host(hostname)
+                .await
+                .map_err(|e| Error::lookup(hostname, e))?
+                .collect()
+        };
         let v4 = RecursiveRequest::find_node_for_routing_table(
             self.dht.clone(),
             self.dht.id,
@@ -1155,7 +1261,7 @@ impl DhtWorker {
                     let (id, addr) = r.unwrap();
                     futs.push(async move {
                         table.write().mark_outgoing_request(&id, now());
-                        match self.dht.request(Request::Ping, addr).await {
+                        match self.dht.request(Request::Ping, addr, None).await {
                             Ok(_) => {
                                 table.write().mark_response(&id, now());
                             },
@@ -1179,7 +1285,7 @@ impl DhtWorker {
         &self,
         mut socket: UdpSocket,
         bind_opts: BindOpts<'_>,
-        mut input_rx: UnboundedReceiver<WorkerSendRequest>,
+        mut input_rx: Receiver<WorkerSendRequest>,
         output_tx: Sender<(Message<ByteBufOwned>, SocketAddr)>,
         #[cfg(test)] mut receive_errors: Option<tokio::sync::mpsc::UnboundedReceiver<io::Error>>,
     ) -> crate::Result<()> {
@@ -1250,7 +1356,7 @@ impl DhtWorker {
     async fn frame_on_socket(
         &self,
         socket: &UdpSocket,
-        input_rx: &mut UnboundedReceiver<WorkerSendRequest>,
+        input_rx: &mut Receiver<WorkerSendRequest>,
         output_tx: &Sender<(Message<ByteBufOwned>, SocketAddr)>,
         retry_delay: &mut Duration,
         #[cfg(test)] receive_errors: &mut Option<tokio::sync::mpsc::UnboundedReceiver<io::Error>>,
@@ -1258,6 +1364,7 @@ impl DhtWorker {
         let writer = async {
             let mut buf = Vec::new();
             while let Some(WorkerSendRequest {
+                permit,
                 our_tid,
                 message,
                 addr,
@@ -1275,7 +1382,16 @@ impl DhtWorker {
                     message.kind,
                 )
                 .unwrap();
-                if let Err(e) = socket.send_to(&buf, addr).await {
+                let sent = permit
+                    .send_if_current(self.dht.network_gate.as_deref(), socket.send_to(&buf, addr))
+                    .await;
+                let Some(sent) = sent else {
+                    if let Some(tid) = our_tid {
+                        self.on_send_error(tid, addr, Error::ReceiverDead);
+                    }
+                    continue;
+                };
+                if let Err(e) = sent {
                     debug!("error sending to {addr}: {e:#}");
                     if let Some(tid) = our_tid {
                         self.on_send_error(tid, addr, Error::Send(e));
@@ -1329,7 +1445,7 @@ impl DhtWorker {
         self,
         socket: UdpSocket,
         bind_opts: BindOpts<'_>,
-        in_rx: UnboundedReceiver<WorkerSendRequest>,
+        in_rx: Receiver<WorkerSendRequest>,
         bootstrap_addrs: &[String],
         #[cfg(test)] receive_errors: Option<tokio::sync::mpsc::UnboundedReceiver<io::Error>>,
     ) -> crate::Result<()> {
@@ -1410,6 +1526,7 @@ impl DhtWorker {
 
 #[derive(Default)]
 pub struct DhtConfig<'a> {
+    pub network_gate: Option<Arc<librqbit_core::spawn_utils::NetworkGate>>,
     pub peer_id: Option<Id20>,
     pub bootstrap_addrs: Option<Vec<String>>,
     pub routing_table: Option<RoutingTable>,
@@ -1455,8 +1572,8 @@ impl DhtState {
 
             let token = config.cancellation_token.take().unwrap_or_default();
 
-            let (in_tx, in_rx) = unbounded_channel();
-            let state = Arc::new(Self::new_internal(
+            let (in_tx, in_rx) = channel(1024);
+            let mut state = Self::new_internal(
                 peer_id,
                 in_tx,
                 config.routing_table,
@@ -1464,13 +1581,15 @@ impl DhtState {
                 listen_addr,
                 config.peer_store.unwrap_or_else(|| PeerStore::new(peer_id)),
                 token,
-            ));
+            );
+            state.network_gate = config.network_gate.clone();
+            let state = Arc::new(state);
 
             spawn_with_cancel(
                 debug_span!("dht"),
                 "dht",
                 state.cancellation_token.clone(),
-                {
+                librqbit_core::spawn_utils::NetworkGate::run(config.network_gate, {
                     let state = state.clone();
                     async move {
                         let worker = DhtWorker { dht: state };
@@ -1489,7 +1608,7 @@ impl DhtState {
                             )
                             .await
                     }
-                },
+                }),
             );
             Ok(state)
         }
@@ -1631,7 +1750,7 @@ mod tests {
         let remote_id = Id20::new([2; 20]);
         let mut routing = RoutingTable::new(local_id, None);
         routing.add_node(remote_id, remote_addr);
-        let (send_tx, send_rx) = unbounded_channel();
+        let (send_tx, send_rx) = tokio::sync::mpsc::channel(1024);
         let (receive_error_tx, receive_errors) = unbounded_channel();
         let dht = std::sync::Arc::new(DhtState::new_internal(
             local_id,
@@ -1783,7 +1902,7 @@ mod tests {
             super::UdpSocket::bind_udp((Ipv4Addr::LOCALHOST, 0).into(), bind_opts).unwrap();
         let listen_addr = socket.bind_addr();
         let id = Id20::new([1; 20]);
-        let (send_tx, send_rx) = unbounded_channel();
+        let (send_tx, send_rx) = tokio::sync::mpsc::channel(1024);
         let (datagram_tx, mut datagrams) = channel(1);
         let (receive_error_tx, receive_errors) = unbounded_channel();
         let (event_tx, mut events) = unbounded_channel();
@@ -1895,5 +2014,248 @@ mod tests {
         // Some platforms refuse to send a datagram this large, which is fine.
         let _ = silent.send_to(&[0u8; 20_000], dht.listen_addr()).await;
         assert_answers_ping(&dht).await;
+    }
+}
+
+#[test]
+fn queued_datagrams_require_the_same_policy_and_live_search() {
+    let gate = NetworkGate::default();
+    assert!(gate.open(gate.close()));
+    let (owner, stream) = unbounded_channel();
+    let permit = SendPermit {
+        request: None,
+        deadline: tokio::time::Instant::now() + RESPONSE_TIMEOUT,
+        generation: Some(gate.generation()),
+        owner: Some(owner),
+    };
+    assert!(permit.valid(Some(&gate)));
+    let next = gate.close();
+    assert!(!permit.valid(Some(&gate)));
+    assert!(gate.open(next));
+    assert!(!permit.valid(Some(&gate)));
+    let current = SendPermit {
+        generation: Some(gate.generation()),
+        ..permit
+    };
+    assert!(current.valid(Some(&gate)));
+    drop(stream);
+    assert!(!current.valid(Some(&gate)));
+}
+
+#[cfg(test)]
+mod send_tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+    use tokio::time::timeout;
+    use tokio_util::task::TaskTracker;
+    const LIMIT: Duration = Duration::from_secs(3);
+
+    fn state(
+        local: SocketAddr,
+        remote: SocketAddr,
+    ) -> (Arc<DhtState>, Receiver<WorkerSendRequest>) {
+        let (tx, rx) = channel(1);
+        let id = Id20::new([1; 20]);
+        let mut routing = RoutingTable::new(id, None);
+        routing.add_node(Id20::new([2; 20]), remote);
+        let dht = DhtState::new_internal(
+            id,
+            tx,
+            Some(routing),
+            None,
+            local,
+            PeerStore::new(id),
+            CancellationToken::new(),
+        );
+        (Arc::new(dht), rx)
+    }
+
+    #[tokio::test]
+    async fn dropping_a_search_after_send_releases_unanswered_requests() {
+        let socket =
+            UdpSocket::bind_udp((Ipv4Addr::LOCALHOST, 0).into(), BindOpts::default()).unwrap();
+        let remote = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let (dht, rx) = state(socket.bind_addr(), remote.local_addr().unwrap());
+        let worker = DhtWorker { dht: dht.clone() };
+        let (tx, _out) = channel(1);
+        let framer = tokio::spawn(async move {
+            tokio::select! {
+                _ = worker.dht.cancellation_token.cancelled() => (),
+                result = worker.framer(socket, BindOpts::default(), rx, tx, None) => panic!("framer stopped: {result:?}"),
+            }
+        });
+        let tasks = TaskTracker::new();
+        let peers = librqbit_core::spawn_utils::tracked(tasks.clone(), async {
+            dht.get_peers(Id20::new([7; 20]), None)
+        })
+        .await;
+        let mut buf = [0; 2048];
+        let (size, _) = timeout(LIMIT, remote.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let packet = bprotocol::deserialize_message::<ByteBufOwned>(&buf[..size]).unwrap();
+        assert!(matches!(packet.kind, MessageKind::GetPeersRequest(_)));
+        assert_eq!(dht.stats().outstanding_requests, 1);
+        drop(peers);
+        tasks.close();
+        timeout(LIMIT, tasks.wait()).await.unwrap();
+        let remaining = dht.stats().outstanding_requests;
+        dht.cancellation_token.cancel();
+        timeout(LIMIT, framer).await.unwrap().unwrap();
+        assert_eq!(remaining, 0);
+    }
+
+    #[tokio::test]
+    async fn a_full_queue_rejects_only_excess_work_and_recovers() {
+        let remote = (Ipv4Addr::LOCALHOST, 12345).into();
+        let (dht, mut rx) = state((Ipv4Addr::LOCALHOST, 0).into(), remote);
+        let mut first = Box::pin(dht.request(Request::Ping, remote, None));
+        assert!(futures::poll!(&mut first).is_pending());
+        for _ in 0..8 {
+            assert!(matches!(
+                dht.request(Request::Ping, remote, None).await,
+                Err(Error::SendQueueFull)
+            ));
+            assert_eq!(dht.stats().outstanding_requests, 1);
+        }
+        let sent = rx.recv().await.unwrap();
+        drop(first);
+        assert_eq!(dht.stats().outstanding_requests, 0);
+        // Reuse a wire ID while a delayed error for its previous owner arrives.
+        let old = sent.our_tid.unwrap();
+        dht.next_transaction_id
+            .store(old + 65536, Ordering::Relaxed);
+        let mut next = Box::pin(dht.request(Request::Ping, remote, None));
+        assert!(futures::poll!(&mut next).is_pending());
+        let current = rx.recv().await.unwrap();
+        let worker = DhtWorker { dht: dht.clone() };
+        worker.on_send_error(old, remote, Error::ReceiverDead);
+        assert_eq!(dht.stats().outstanding_requests, 1);
+        worker.on_send_error(current.our_tid.unwrap(), remote, Error::ReceiverDead);
+        assert!(matches!(next.await, Err(Error::ReceiverDead)));
+        assert_eq!(dht.stats().outstanding_requests, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_and_canceled_requests_release_a_backpressured_writer() {
+        let remote = (Ipv4Addr::LOCALHOST, 12345).into();
+        let (dht, mut rx) = state((Ipv4Addr::LOCALHOST, 0).into(), remote);
+        for expire in [true, false] {
+            let mut request = Box::pin(dht.request(Request::Ping, remote, None));
+            assert!(futures::poll!(&mut request).is_pending());
+            let queued = rx.recv().await.unwrap();
+            let (ready, blocked) = tokio::sync::oneshot::channel::<()>();
+            let send = queued.permit.send_if_current(None, blocked);
+            tokio::pin!(send);
+            assert!(futures::poll!(&mut send).is_pending());
+            if expire {
+                tokio::time::advance(RESPONSE_TIMEOUT).await;
+                assert!(matches!(request.await, Err(Error::ResponseTimeout(_))));
+            } else {
+                drop(request);
+            }
+            assert_eq!(dht.stats().outstanding_requests, 0);
+            assert!(matches!(futures::poll!(&mut send), Poll::Ready(None)));
+            drop(ready);
+            assert!(
+                queued
+                    .permit
+                    .send_if_current(None, async { true })
+                    .await
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn search_drop_wakes_stalled_announce_without_socket_readiness() {
+        let remote = (Ipv4Addr::LOCALHOST, 12345).into();
+        let (dht, _rx) = state((Ipv4Addr::LOCALHOST, 0).into(), remote);
+        let (owner, stream) = unbounded_channel();
+        let permit = dht.permit(Some(owner));
+        let (started, blocked) = tokio::sync::oneshot::channel();
+        let writer = tokio::spawn(async move {
+            permit
+                .send_if_current(None, async move {
+                    started.send(()).unwrap();
+                    std::future::pending::<()>().await
+                })
+                .await
+        });
+        blocked.await.unwrap();
+        drop(stream);
+        // Only the search sender can wake the writer before its deadline.
+        assert_eq!(timeout(LIMIT, writer).await.unwrap().unwrap(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_replies_and_announces_expire_from_enqueue_time() {
+        let remote = (Ipv4Addr::LOCALHOST, 12345).into();
+        let (dht, _rx) = state((Ipv4Addr::LOCALHOST, 0).into(), remote);
+        let (owner, _stream) = unbounded_channel();
+        for search in [None, Some(owner)] {
+            let permit = dht.permit(search);
+            let send = permit.send_if_current(None, std::future::pending::<()>());
+            tokio::pin!(send);
+            assert!(futures::poll!(&mut send).is_pending());
+            tokio::time::advance(RESPONSE_TIMEOUT).await;
+            assert!(matches!(futures::poll!(&mut send), Poll::Ready(None)));
+            assert!(permit.send_if_current(None, async { true }).await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn backpressured_send_rechecks_policy_and_owner_before_writing() {
+        for change in ["revoke", "close", "unchanged"] {
+            let gate = NetworkGate::default();
+            assert!(gate.open(gate.close()));
+            let (owner, stream) = unbounded_channel();
+            let permit = SendPermit {
+                request: None,
+                deadline: tokio::time::Instant::now() + RESPONSE_TIMEOUT,
+                generation: Some(gate.generation()),
+                owner: Some(owner),
+            };
+            let (ready, pending) = tokio::sync::oneshot::channel();
+            let socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let remote = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let destination = remote.local_addr().unwrap();
+            {
+                let send = permit.send_if_current(Some(&gate), async {
+                    pending.await.unwrap();
+                    socket.send_to(b"query", destination).await.unwrap();
+                });
+                tokio::pin!(send);
+                assert!(futures::poll!(&mut send).is_pending());
+                match change {
+                    "revoke" => drop(stream),
+                    "close" => assert!(gate.open(gate.close())),
+                    _ => (),
+                }
+                ready.send(()).unwrap();
+                assert_eq!(send.await.is_some(), change == "unchanged");
+            }
+            // A marker on the same socket makes a skipped send observable
+            // without waiting for a negative receive timeout.
+            socket.send_to(b"end", destination).await.unwrap();
+            let mut buf = [0; 16];
+            let (size, _) = timeout(LIMIT, remote.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            let expected: &[u8] = if change == "unchanged" {
+                b"query"
+            } else {
+                b"end"
+            };
+            assert_eq!(&buf[..size], expected);
+        }
     }
 }

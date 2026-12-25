@@ -29,6 +29,9 @@ jobs:
       - name: cargo check
         run: cargo check
 
+      - name: Check standalone rqbit CLI with Rust TLS
+        run: cargo check --locked -p rqbit --bin rqbit --no-default-features --features rust-tls
+
       - name: fmt check
         run: cargo fmt --all -- --check
 

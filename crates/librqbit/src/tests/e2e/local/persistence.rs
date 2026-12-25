@@ -451,6 +451,11 @@ async fn cancelled_delete_serializes_unlink_with_retry_and_shutdown() -> anyhow:
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gated_restore_rejects_missing_metadata_before_network_admission() -> anyhow::Result<()> {
+    json_registration_at(MissingMetadata).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unrelated_insert_retries_failed_pause_on_restart() -> anyhow::Result<()> {
     json_registration_at(FailedPauseFlush).await
 }
@@ -574,6 +579,7 @@ enum RegistrationScenario {
     FailedFlush,
     Unlink,
     StopDuringUnlink,
+    MissingMetadata,
     FailedPauseFlush,
     FailedResumeFlush,
     Pause,
@@ -594,7 +600,8 @@ impl RegistrationScenario {
             Bitfield => Some(StorePoint::Bitfield),
             Unlink | StopDuringUnlink => Some(StorePoint::Unlink),
             Pause | Resume | Selection => Some(StorePoint::Metadata),
-            FailedFlush | FailedPauseFlush | FailedResumeFlush | ReadOnlyRestore => None,
+            FailedFlush | FailedPauseFlush | FailedResumeFlush | MissingMetadata
+            | ReadOnlyRestore => None,
         }
     }
 }
@@ -739,6 +746,15 @@ async fn json_registration_at(scenario: RegistrationScenario) -> anyhow::Result<
                 tokio::fs::create_dir(folder.join(format!("{:?}.torrent.tmp", old.info_hash())))
                     .await?;
             }
+            MissingMetadata => {
+                let old = add(42, false)
+                    .await?
+                    .into_handle()
+                    .context("missing torrent")?;
+                old.wait_until_initialized().await?;
+                tokio::fs::remove_file(folder.join(format!("{:?}.torrent", old.info_hash())))
+                    .await?;
+            }
             Unlink | StopDuringUnlink => {
                 let old = add(42, true)
                     .await?
@@ -850,6 +866,29 @@ async fn json_registration_at(scenario: RegistrationScenario) -> anyhow::Result<
     timeout(TIMEOUT, session.stop()).await?;
     result.with_context(|| format!("{scenario:?}"))??;
     drop(session);
+    if scenario == MissingMetadata {
+        let gated = Session::new_with_opts(
+            dir.path().into(),
+            SessionOptions {
+                network_gate: Some(Arc::default()),
+                persistence: Some(SessionPersistenceConfig::Json {
+                    folder: Some(folder.clone()),
+                }),
+                ..local_session()
+            },
+        );
+        match timeout(TIMEOUT, gated).await? {
+            Ok(unexpected) => {
+                unexpected.stop().await;
+                anyhow::bail!("gated restore accepted missing metadata");
+            }
+            Err(error) => assert!(
+                error.to_string().contains("without local metadata"),
+                "{error:#}"
+            ),
+        }
+        return Ok(());
+    }
     let reopened = timeout(TIMEOUT, start()).await??;
     let ids = reopened.with_torrents(|all| all.map(|(id, _)| id).collect::<Vec<_>>());
     let paused = reopened
