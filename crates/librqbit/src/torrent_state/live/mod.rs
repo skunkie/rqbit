@@ -1027,7 +1027,7 @@ impl TorrentStateLive {
             self.new_pieces_notify.notify_waiters();
             return Err(error.context("file storage could not complete a verified piece"));
         }
-        self.mark_piece_hash_ok(pieces, id);
+        pieces.mark_piece_hash_ok(id, &self.metadata.file_infos);
 
         let piece_len = self.lengths.piece_length(id) as u64;
         self.stats
@@ -1079,22 +1079,6 @@ impl TorrentStateLive {
             {
                 let _ = live.request_close();
             }
-        }
-    }
-
-    // Marks a verified piece as had, together with the files it belongs to, so that
-    // invalidate_pieces() never sees one counted without the other.
-    fn mark_piece_hash_ok(&self, pieces: &mut PieceTracker, id: ValidPieceIndex) {
-        pieces.mark_piece_hash_ok(id);
-        for (idx, file_info) in self
-            .metadata
-            .file_infos
-            .iter()
-            .enumerate()
-            .skip_while(|(_, fi)| !fi.piece_range.contains(&id.get()))
-            .take_while(|(_, fi)| fi.piece_range.contains(&id.get()))
-        {
-            let _remaining = pieces.update_file_have_on_piece_completed(id, idx, file_info);
         }
     }
 
@@ -2366,7 +2350,12 @@ impl PeerHandler {
 
             let full_piece_download_time = {
                 let mut g = state.lock_write("mark_chunk_downloaded");
-                let chunk_marking_result = g.get_pieces_mut()?.mark_chunk_downloaded(piece);
+                let others = g.get_pieces_mut()?.other_claimants(
+                    chunk_info.piece_index,
+                    chunk_info.chunk_index as usize,
+                    addr,
+                );
+                let chunk_marking_result = g.get_pieces_mut()?.mark_chunk_downloaded(piece, addr);
                 trace!(?piece, chunk_marking_result=?chunk_marking_result);
 
                 match chunk_marking_result {
@@ -2385,11 +2374,6 @@ impl PeerHandler {
                     }
                     Some(ChunkMarkingResult::NotCompleted) => {
                         // Another participant's duplicate of this chunk is not needed.
-                        let others = g.get_pieces_mut()?.other_claimants(
-                            chunk_info.piece_index,
-                            chunk_info.chunk_index as usize,
-                            addr,
-                        );
                         drop(g);
                         for peer in others {
                             state.peers.with_live_mut(peer, "cancel_duplicate", |live| {
@@ -2464,7 +2448,7 @@ impl PeerHandler {
 
                     state.transmit_haves(chunk_info.piece_index);
                 }
-                false if !others.is_empty() => {
+                false if completed.mixed_sources() => {
                     // Several peers sent its chunks, so the corrupt one is unknown: fetch it
                     // again from one peer, whose failure then tells.
                     warn!(

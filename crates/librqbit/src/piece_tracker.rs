@@ -20,7 +20,6 @@ use peer_binary_protocol::Piece;
 
 use crate::{
     chunk_tracker::{ChunkMarkingResult, ChunkTracker},
-    file_info::FileInfo,
     type_aliases::{FileInfos, FilePriorities, PeerHandle},
 };
 
@@ -64,6 +63,10 @@ pub struct InflightPiece {
     claims: Vec<[Option<Claim>; CLAIMS_PER_CHUNK]>,
     /// The order of the next claim, so the most recent request is known.
     next_order: u32,
+    free: std::ops::Range<usize>,
+    outstanding: HashMap<PeerHandle, usize>,
+    first_source: Option<PeerHandle>,
+    mixed_sources: bool,
     /// Whether the piece is shared, so each participant holds few of its
     /// requests at once.
     shared: bool,
@@ -88,6 +91,10 @@ impl InflightPiece {
             joiners: Vec::new(),
             claims: vec![[None; CLAIMS_PER_CHUNK]; chunks as usize],
             next_order: 0,
+            free: 0..chunks as usize,
+            outstanding: HashMap::new(),
+            first_source: None,
+            mixed_sources: false,
             shared: false,
         }
     }
@@ -104,11 +111,39 @@ impl InflightPiece {
 
     /// Frees the chunks `peer` requested, so another participant can.
     fn release_claims_of(&mut self, peer: PeerHandle) {
-        for claim in self.claims.iter_mut().flatten() {
-            if claim.is_some_and(|claim| claim.peer == peer) {
-                *claim = None;
+        self.release_matching(peer, false);
+    }
+
+    fn release_matching(&mut self, peer: PeerHandle, cancelled_only: bool) {
+        for (index, slots) in self.claims.iter_mut().enumerate() {
+            for slot in slots {
+                if slot.is_some_and(|c| c.peer == peer && (!cancelled_only || c.cancelling)) {
+                    *slot = None;
+                    self.free.start = self.free.start.min(index);
+                    self.free.end = self.free.end.max(index + 1);
+                    *self.outstanding.get_mut(&peer).expect("counted claim") -= 1;
+                }
             }
         }
+        self.outstanding.retain(|_, n| *n != 0);
+    }
+
+    fn received(&mut self, index: usize, source: PeerHandle) {
+        self.mixed_sources |= *self.first_source.get_or_insert(source) != source;
+        for claim in self.claims[index].iter_mut().filter_map(Option::take) {
+            let n = self
+                .outstanding
+                .get_mut(&claim.peer)
+                .expect("counted claim");
+            *n -= 1;
+            if *n == 0 {
+                self.outstanding.remove(&claim.peer);
+            }
+        }
+    }
+
+    pub fn mixed_sources(&self) -> bool {
+        self.mixed_sources
     }
 
     /// Marks the requests `peer` made as being cancelled by a steal.
@@ -122,11 +157,7 @@ impl InflightPiece {
 
     /// Frees the chunks of `peer`'s requests that a steal cancelled.
     fn release_cancelled_claims_of(&mut self, peer: PeerHandle) {
-        for claim in self.claims.iter_mut().flatten() {
-            if claim.is_some_and(|claim| claim.peer == peer && claim.cancelling) {
-                *claim = None;
-            }
-        }
+        self.release_matching(peer, true);
     }
 
     /// Removes `peer` from the participants, handing ownership to the first
@@ -169,13 +200,11 @@ impl InflightPiece {
         let missing = |chunk: &usize| !chunks.is_chunk_downloaded(piece, *chunk);
         let free =
             |chunk: &usize| missing(chunk) && self.claims[*chunk].iter().all(Option::is_none);
-        let held = (0..count)
-            .filter(|chunk| missing(chunk) && self.claimed_by(*chunk, peer))
-            .count();
+        let held = self.outstanding.get(&peer).copied().unwrap_or_default();
         let first_free = if peer == self.peer {
-            (0..count).find(free)
+            self.free.clone().find(free)
         } else {
-            (0..count).rev().find(free)
+            self.free.clone().rev().find(free)
         };
         if let Some(index) = first_free {
             if self.shared && held >= SHARED_PIPELINE_CHUNKS {
@@ -212,6 +241,7 @@ impl InflightPiece {
     fn claim(&mut self, chunk: usize, peer: PeerHandle) {
         let order = self.next_order;
         if let Some(slot) = self.claims[chunk].iter_mut().find(|slot| slot.is_none()) {
+            *self.outstanding.entry(peer).or_default() += 1;
             *slot = Some(Claim {
                 peer,
                 order,
@@ -417,7 +447,7 @@ impl PieceTracker {
         let (piece, old_peer, _) = self
             .inflight
             .iter()
-            .filter(|(_, info)| info.peer != req.peer)
+            .filter(|(piece, info)| info.peer != req.peer && !self.unshareable.contains(piece))
             .filter(|(p, _)| (req.peer_has_piece)(**p))
             .map(|(p, info)| (*p, info.peer, info.started.elapsed()))
             .filter(|(_, _, elapsed)| *elapsed >= min_elapsed)
@@ -548,7 +578,16 @@ impl PieceTracker {
             return ChunkClaim::Done;
         }
         let claim = info.next_claim(&self.chunks, piece, peer);
-        if let ChunkClaim::Chunk { index, .. } = claim {
+        if let ChunkClaim::Chunk { index, duplicate } = claim {
+            // The search also skipped completed chunks and retained claims.
+            // A release reopens only the range containing freed slots.
+            if !duplicate {
+                if info.peer == peer {
+                    info.free.start = index + 1;
+                } else {
+                    info.free.end = index;
+                }
+            }
             info.claim(index, peer);
         }
         claim
@@ -623,10 +662,16 @@ impl PieceTracker {
     }
 
     /// Mark a piece as downloaded after verification and storage completion succeed.
-    pub fn mark_piece_hash_ok(&mut self, piece: ValidPieceIndex) {
+    pub fn mark_piece_hash_ok(&mut self, piece: ValidPieceIndex, files: &FileInfos) {
         self.checking.remove(&piece);
         self.unshareable.remove(&piece);
         self.chunks.mark_piece_downloaded(piece);
+        for (idx, file) in files.iter().enumerate() {
+            if file.piece_range.contains(&piece.get()) {
+                self.chunks
+                    .update_file_have_on_piece_completed(piece, idx, file);
+            }
+        }
     }
 
     /// Mark a piece we have as missing again - requeues the piece if it's selected.
@@ -705,8 +750,22 @@ impl PieceTracker {
     pub fn mark_chunk_downloaded(
         &mut self,
         piece: &Piece<ByteBuf<'_>>,
+        source: PeerHandle,
     ) -> Option<ChunkMarkingResult> {
-        self.chunks.mark_chunk_downloaded(piece)
+        let id = self
+            .chunks
+            .get_lengths()
+            .validate_piece_index(piece.index)?;
+        let result = self.chunks.mark_chunk_downloaded(piece)?;
+        if !matches!(result, ChunkMarkingResult::PreviouslyCompleted)
+            && let Some(info) = self.inflight.get_mut(&id)
+        {
+            info.received(
+                (piece.begin / librqbit_core::constants::CHUNK_SIZE) as usize,
+                source,
+            );
+        }
+        Some(result)
     }
 
     /// Update which files are selected for download.
@@ -719,17 +778,6 @@ impl PieceTracker {
             .update_only_files(file_infos, new_only_files, |piece| {
                 !self.inflight.contains_key(&piece) && !self.checking.contains(&piece)
             })
-    }
-
-    /// Update per-file have bytes when a piece completes. Returns remaining bytes for the file.
-    pub fn update_file_have_on_piece_completed(
-        &mut self,
-        piece_id: ValidPieceIndex,
-        file_id: usize,
-        file_info: &FileInfo,
-    ) -> u64 {
-        self.chunks
-            .update_file_have_on_piece_completed(piece_id, file_id, file_info)
     }
 
     /// Flush the have pieces bitfield to disk.
@@ -870,7 +918,10 @@ mod tests {
 
     fn chunk_arrives(tracker: &mut PieceTracker, piece: ValidPieceIndex, chunk: u32) {
         let block = [0u8; 16384];
-        tracker.mark_chunk_downloaded(&Piece::from_data(piece.get(), chunk * 16384, &block));
+        tracker.mark_chunk_downloaded(
+            &Piece::from_data(piece.get(), chunk * 16384, &block),
+            peer(1),
+        );
     }
 
     #[test]
@@ -932,12 +983,10 @@ mod tests {
             "the owner holds more than two requests"
         );
 
+        let cancel = tracker.other_claimants(piece_0, 3, peer(2));
         chunk_arrives(&mut tracker, piece_0, 3);
-        assert_eq!(
-            tracker.other_claimants(piece_0, 3, peer(2)),
-            [peer(1)],
-            "the owner's copy can be cancelled"
-        );
+        assert!(!tracker.holds_claim(piece_0, 3, peer(1)));
+        assert_eq!(cancel, [peer(1)], "the owner's copy can be cancelled");
         assert_eq!(
             tracker.claim_chunk(piece_0, peer(2)),
             ChunkClaim::Chunk {
@@ -1577,7 +1626,7 @@ mod tests {
         assert!(duration.is_some());
         assert!(!tracker.is_inflight(piece));
         // Simulate successful hash check
-        tracker.mark_piece_hash_ok(piece);
+        tracker.mark_piece_hash_ok(piece, &file_infos);
         assert!(tracker.chunks().is_piece_have(piece));
     }
 
@@ -1802,12 +1851,12 @@ mod tests {
             let first = Piece::from_data(0, 0, &block[..]);
             let last = Piece::from_data(0, CHUNK_SIZE, &block[..]);
             assert!(matches!(
-                tracker.mark_chunk_downloaded(&first),
+                tracker.mark_chunk_downloaded(&first, peer(1)),
                 Some(ChunkMarkingResult::NotCompleted)
             ));
             if checking {
                 assert!(matches!(
-                    tracker.mark_chunk_downloaded(&last),
+                    tracker.mark_chunk_downloaded(&last, peer(1)),
                     Some(ChunkMarkingResult::Completed)
                 ));
                 assert_eq!(tracker.take_inflight(piece).unwrap().peer, peer(1));
@@ -1835,11 +1884,11 @@ mod tests {
                 ));
             } else {
                 assert!(matches!(
-                    tracker.mark_chunk_downloaded(&last),
+                    tracker.mark_chunk_downloaded(&last, peer(1)),
                     Some(ChunkMarkingResult::Completed)
                 ));
                 assert_eq!(tracker.take_inflight(piece).unwrap().peer, peer(1));
-                tracker.mark_piece_hash_ok(piece);
+                tracker.mark_piece_hash_ok(piece, &file_infos);
                 assert!(tracker.chunks().is_piece_have(piece));
             }
         }
@@ -2012,6 +2061,112 @@ mod tests {
                 assert_eq!(tracker.get_inflight(piece_0).unwrap().peer, peer_a);
             }
             _ => panic!("Expected Stolen, got {:?}", result),
+        }
+    }
+
+    #[test]
+    fn eviction_and_redownload_span_empty_files() {
+        let lengths = Lengths::new(16384, 16384).unwrap();
+        let id = lengths.validate_piece_index(0).unwrap();
+        let files: FileInfos = [8192, 0, 8192]
+            .into_iter()
+            .enumerate()
+            .map(|(i, len)| {
+                let offset = if i == 0 { 0 } else { 8192 };
+                crate::file_info::FileInfo {
+                    relative_filename: i.to_string().into(),
+                    len,
+                    offset_in_torrent: offset,
+                    piece_range: lengths.iter_pieces_within_offset(offset, len),
+                    attrs: Default::default(),
+                }
+            })
+            .collect();
+        let have = BF::from_boxed_slice(vec![0].into_boxed_slice());
+        let selected = BF::from_boxed_slice(vec![128].into_boxed_slice());
+        let mut tracker = PieceTracker::new(
+            ChunkTracker::new(have.into_dyn(), selected, lengths, &files).unwrap(),
+        );
+        for _ in 0..2 {
+            tracker.mark_piece_hash_ok(id, &files);
+            assert_eq!(tracker.chunks().per_file_have_bytes(), &[8192, 0, 8192]);
+            assert!(tracker.mark_piece_missing(id, &files));
+            assert_eq!(tracker.chunks().per_file_have_bytes(), &[0, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn arrival_retires_waiting_duplicates_and_preserves_departed_sources() {
+        let (mut tracker, files) = make_tracker(1, 2);
+        let id = first_piece(&tracker);
+        acquire_with(&mut tracker, &files, peer(1), &[], &[id]);
+        acquire_with(&mut tracker, &files, peer(2), &[], &[id]);
+        assert_eq!(
+            claims(&mut tracker, id, &[peer(1), peer(2), peer(2)]),
+            [Some(0), Some(1), Some(0)]
+        );
+        chunk_arrives(&mut tracker, id, 0);
+        assert!(!tracker.holds_claim(id, 0, peer(2)));
+        tracker.leave_shared_pieces(peer(1));
+        tracker.mark_chunk_downloaded(&Piece::from_data(0, 16384, &[0; 16384]), peer(2));
+        assert!(tracker.take_inflight(id).unwrap().mixed_sources());
+        tracker.mark_shared_piece_hash_failed(id);
+        acquire_with(&mut tracker, &files, peer(2), &[id], &[]);
+        let priorities = make_default_file_priorities(&files);
+        let result = tracker.acquire_piece(AcquireRequest {
+            peer: peer(3),
+            peer_avg_time: Some(Duration::ZERO),
+            priority_pieces: std::iter::empty(),
+            file_priorities: &priorities,
+            file_infos: &files,
+            peer_has_piece: |_| true,
+            can_steal: |_| true,
+            can_reserve: |_| true,
+            queued_pieces: false,
+            shared_pieces: &[(id, 0)],
+        });
+        assert!(matches!(result, AcquireResult::NoneAvailable));
+    }
+
+    #[test]
+    fn released_holes_advance_past_out_of_order_arrivals() {
+        let (mut tracker, files) = make_tracker(1, 512);
+        let id = first_piece(&tracker);
+        acquire_with(&mut tracker, &files, peer(1), &[id], &[]);
+        assert_eq!(
+            claims(&mut tracker, id, &[peer(1); 3]),
+            [Some(0), Some(1), Some(2)]
+        );
+        chunk_arrives(&mut tracker, id, 1);
+        acquire_with(&mut tracker, &files, peer(2), &[], &[id]);
+        tracker.leave_shared_pieces(peer(1));
+        assert_eq!(claims(&mut tracker, id, &[peer(2); 2]), [Some(0), Some(2)]);
+        assert_eq!(tracker.get_inflight(id).unwrap().free.start, 3);
+    }
+
+    #[test]
+    #[ignore = "manual piece scheduler benchmark"]
+    fn benchmark_claim_sequence() {
+        for chunks in [64, 512, 2048, 8192] {
+            for run in 0..6 {
+                let (mut tracker, files) = make_tracker(1, chunks);
+                let id = first_piece(&tracker);
+                let who = peer(1);
+                acquire_with(&mut tracker, &files, who, &[id], &[]);
+                let start = std::time::Instant::now();
+                for i in 0..chunks {
+                    let ChunkClaim::Chunk {
+                        index,
+                        duplicate: false,
+                    } = tracker.claim_chunk(id, who)
+                    else {
+                        panic!("missing chunk")
+                    };
+                    assert_eq!(index, i as usize);
+                }
+                assert!(matches!(tracker.claim_chunk(id, who), ChunkClaim::Done));
+                println!("claim,{chunks},{run},{}", start.elapsed().as_nanos());
+            }
         }
     }
 }
