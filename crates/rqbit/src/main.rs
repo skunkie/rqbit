@@ -644,6 +644,8 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
 
     let mut sopts = SessionOptions {
         network_gate: None,
+        peer_info_check: None,
+        peer_info_buffer_bytes: None,
         dht,
         // This will be overridden by "server start" below if needed.
         persistence: None,

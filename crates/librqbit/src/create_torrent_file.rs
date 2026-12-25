@@ -97,6 +97,8 @@ async fn create_torrent_raw<'a>(
         .piece_length
         .unwrap_or_else(|| choose_piece_length(&input_files));
 
+    anyhow::ensure!(piece_length != 0, "piece length must be positive");
+
     // Calculate hashes etc.
     const READ_SIZE: u32 = 8192; // todo: twea
     let mut read_buf = vec![0; READ_SIZE as usize];
@@ -154,7 +156,7 @@ async fn create_torrent_raw<'a>(
         }
     }
 
-    if remaining_piece_length > 0 && length > 0 {
+    if remaining_piece_length < piece_length {
         piece_hashes.extend_from_slice(&piece_checksum.finish());
     }
     Ok(CreateTorrentRawResult {
@@ -246,6 +248,30 @@ mod tests {
     use librqbit_core::torrent_metainfo::torrent_from_bytes;
 
     use crate::{create_torrent, spawn_utils::BlockingSpawner};
+
+    #[tokio::test]
+    async fn hashes_only_nonempty_final_pieces() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("fixture");
+        for length in [16_384, 16_385] {
+            std::fs::write(&path, vec![0; length])?;
+            let torrent = create_torrent(
+                &path,
+                super::CreateTorrentOptions {
+                    piece_length: Some(16_384),
+                    ..Default::default()
+                },
+                &BlockingSpawner::new(1),
+            )
+            .await?;
+            let info = torrent.meta.info.data.validate()?;
+            assert_eq!(
+                info.lengths().total_pieces() as usize,
+                length.div_ceil(16_384)
+            );
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_create_torrent() {

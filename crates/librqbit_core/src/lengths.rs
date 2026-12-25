@@ -76,22 +76,45 @@ impl Lengths {
     ) -> crate::Result<Lengths> {
         let total_length = torrent
             .iter_file_details_raw(encoding_rs::UTF_8)?
-            .map(|d| d.len)
-            .sum();
-        Lengths::new(total_length, torrent.piece_length)
+            .try_fold(0u64, |sum, file| sum.checked_add(file.len))
+            .ok_or(Error::BadTorrentPieces)?;
+        Self::from_v1(
+            total_length,
+            torrent.piece_length,
+            torrent.pieces.as_ref().len(),
+        )
+    }
+
+    /// Check hash storage before any allocation indexed by piece or chunk.
+    pub fn from_v1(total_length: u64, piece_length: u32, hash_bytes: usize) -> crate::Result<Self> {
+        let lengths = Self::new(total_length, piece_length)?;
+        if (lengths.total_pieces() as usize).checked_mul(20) != Some(hash_bytes) {
+            return Err(Error::BadTorrentPieces);
+        }
+        Ok(lengths)
     }
 
     pub fn new(total_length: u64, piece_length: u32) -> crate::Result<Self> {
         if total_length == 0 {
             return Err(Error::BadTorrentZeroLength);
         }
-        let total_pieces = total_length.div_ceil(piece_length as u64) as u32;
+        if piece_length == 0 {
+            return Err(Error::BadTorrentPieces);
+        }
+        let total_pieces = u32::try_from(total_length.div_ceil(piece_length as u64))
+            .map_err(|_| Error::BadTorrentPieces)?;
+        let chunks_per_piece = piece_length.div_ceil(CHUNK_SIZE);
+        let last_piece_length = last_element_size(total_length, piece_length as u64) as u32;
+        (total_pieces - 1)
+            .checked_mul(chunks_per_piece)
+            .and_then(|n| n.checked_add(last_piece_length.div_ceil(CHUNK_SIZE)))
+            .ok_or(Error::BadTorrentPieces)?;
         Ok(Self {
             piece_length,
             total_length,
-            chunks_per_piece: (piece_length as u64).div_ceil(CHUNK_SIZE as u64) as u32,
+            chunks_per_piece,
             last_piece_id: total_pieces - 1,
-            last_piece_length: last_element_size(total_length, piece_length as u64) as u32,
+            last_piece_length,
         })
     }
 
@@ -296,6 +319,16 @@ pub struct CurrentPiece {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_unrepresentable_piece_and_chunk_counts_and_wrong_hash_lengths() {
+        assert!(Lengths::new(1, 0).is_err());
+        assert!(Lengths::new(1 << 32, 1).is_err());
+        assert!(Lengths::new(1 << 46, 1 << 20).is_err());
+        assert!(Lengths::from_v1(3_000_000_000, 1, 20).is_err());
+        assert!(Lengths::from_v1(3, 2, 41).is_err());
+        assert_eq!(Lengths::from_v1(3, 2, 40).unwrap().total_pieces(), 2);
+    }
 
     fn make_lengths() -> Lengths {
         Lengths::new(1174243328, 262144).unwrap()

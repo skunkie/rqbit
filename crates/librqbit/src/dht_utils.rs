@@ -1,14 +1,16 @@
-use std::{collections::HashSet, net::SocketAddr, sync::Arc};
+use std::{
+    collections::{HashSet, VecDeque},
+    net::SocketAddr,
+    sync::Arc,
+};
 
+use crate::peer_info_reader::PeerInfo;
 use anyhow::Context;
-use buffers::ByteBufOwned;
 use futures::{Stream, StreamExt, stream::FuturesUnordered};
-use librqbit_core::torrent_metainfo::TorrentMetaV1Info;
 use tracing::{Instrument, debug, debug_span};
 
 use crate::{
-    peer_connection::PeerConnectionOptions, peer_info_reader, spawn_utils::BlockingSpawner,
-    stream_connect::StreamConnector,
+    peer_connection::PeerConnectionOptions, peer_info_reader, stream_connect::StreamConnector,
 };
 use librqbit_core::hash_id::Id20;
 
@@ -16,8 +18,7 @@ use librqbit_core::hash_id::Id20;
 #[allow(clippy::large_enum_variant)]
 pub enum ReadMetainfoResult<Rx> {
     Found {
-        info: TorrentMetaV1Info<ByteBufOwned>,
-        info_bytes: ByteBufOwned,
+        info_bytes: PeerInfo,
         rx: Rx,
         seen: HashSet<SocketAddr>,
     },
@@ -30,48 +31,47 @@ pub enum ReadMetainfoResult<Rx> {
 pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unpin>(
     peer_id: Id20,
     info_hash: Id20,
-    initial_addrs: Vec<SocketAddr>,
+    buffers: Option<crate::peer_info_reader::PeerInfoBudget>,
     addrs_stream: A,
     peer_connection_options: Option<PeerConnectionOptions>,
     connector: Arc<StreamConnector>,
     client_name_and_version: String,
 ) -> ReadMetainfoResult<A> {
-    let mut seen = HashSet::<SocketAddr>::new();
-    let mut addrs = addrs_stream;
-
-    let semaphore = tokio::sync::Semaphore::new(128);
-
-    let read_info_guarded = |addr| {
-        let semaphore = &semaphore;
+    discover(addrs_stream, |addr| {
+        let buffers = buffers.clone();
         let connector = connector.clone();
         let client_name_and_version = client_name_and_version.clone();
         async move {
-            let token = semaphore.acquire().await?;
-            let ret = peer_info_reader::read_metainfo_from_peer(
+            peer_info_reader::read_metainfo_from_peer(
                 addr,
                 peer_id,
                 info_hash,
                 peer_connection_options,
-                // This shouldn't be called anyway as we aren't reading/writing to disk, so it's
-                // ok not to use a shared one.
-                BlockingSpawner::new(1),
+                buffers,
                 connector,
                 client_name_and_version,
             )
             .instrument(debug_span!("read_metainfo_from_peer", ?addr))
             .await
-            .with_context(|| format!("error reading metainfo from {addr}"));
-            drop(token);
-            ret
+            .with_context(|| format!("error reading metainfo from {addr}"))
         }
-    };
+    })
+    .await
+}
 
+const MAX_READERS: usize = 128;
+const HISTORY: usize = 1024;
+
+async fn discover<A, F>(mut addrs: A, read: impl Fn(SocketAddr) -> F) -> ReadMetainfoResult<A>
+where
+    A: Stream<Item = SocketAddr> + Unpin,
+    F: std::future::Future<Output = anyhow::Result<PeerInfo>>,
+{
+    // Retain active addresses and a rolling history of completed attempts
+    // for replay after resolution. Stop pulling peers while all slots are busy.
+    let mut seen = HashSet::new();
+    let mut recent = VecDeque::new();
     let mut unordered = FuturesUnordered::new();
-
-    for a in initial_addrs {
-        seen.insert(a);
-        unordered.push(read_info_guarded(a));
-    }
 
     let mut addrs_completed = false;
 
@@ -83,19 +83,24 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
         tokio::select! {
             done = unordered.next(), if !unordered.is_empty() => {
                 match done {
-                    Some(Ok((info, info_bytes))) => return ReadMetainfoResult::Found { info, info_bytes, seen, rx: addrs },
-                    Some(Err(e)) => {
+                    Some((_, Ok(info_bytes))) => return ReadMetainfoResult::Found { info_bytes, seen, rx: addrs },
+                    Some((addr, Err(e))) => {
+                        recent.push_back(addr);
+                        if recent.len() > HISTORY {
+                            seen.remove(&recent.pop_front().unwrap());
+                        }
                         debug!("{:#}", e);
                     },
                     None => unreachable!()
                 }
             }
 
-            next_addr = addrs.next(), if !addrs_completed => {
+            next_addr = addrs.next(), if !addrs_completed && unordered.len() < MAX_READERS => {
                 match next_addr {
                     Some(addr) => {
                         if seen.insert(addr) {
-                            unordered.push(read_info_guarded(addr));
+                            let attempt = read(addr);
+                            unordered.push(async move { (addr, attempt.await) });
                         }
                         continue;
                     },
@@ -119,6 +124,30 @@ mod tests {
         sync::{Arc, Once},
     };
 
+    #[tokio::test]
+    async fn discovery_backpressures_and_forgets_old_failures() {
+        use std::cell::Cell;
+        let peers = || {
+            futures::stream::iter((1..=3000).map(|port| SocketAddr::from(([127, 0, 0, 1], port))))
+        };
+        let pulled = Cell::new(0);
+        let blocked = discover(peers().inspect(|_| pulled.set(pulled.get() + 1)), |_| {
+            std::future::pending()
+        });
+        tokio::select! {
+            biased;
+            _ = blocked => panic!("readers still waiting"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(pulled.get(), MAX_READERS);
+        let ReadMetainfoResult::ChannelClosed { seen } =
+            discover(peers(), |_| async { anyhow::bail!("unavailable") }).await
+        else {
+            panic!()
+        };
+        assert_eq!(seen.len(), HISTORY);
+    }
+
     static LOG_INIT: Once = Once::new();
 
     fn init_logging() {
@@ -141,7 +170,7 @@ mod tests {
         match read_metainfo_from_peer_receiver(
             peer_id,
             info_hash,
-            Vec::new(),
+            None,
             peer_rx,
             None,
             Arc::new(StreamConnector::new(Default::default()).await.unwrap()),
@@ -149,7 +178,7 @@ mod tests {
         )
         .await
         {
-            ReadMetainfoResult::Found { info, .. } => dbg!(info),
+            ReadMetainfoResult::Found { info_bytes, .. } => dbg!(info_bytes),
             ReadMetainfoResult::ChannelClosed { .. } => todo!("should not have happened"),
         };
     }

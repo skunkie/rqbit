@@ -48,8 +48,7 @@ impl SerializedTorrent {
                 self.trackers_are_source_urls || self.trackers.is_empty(),
                 "cannot restore a torrent without metadata or known source trackers"
             );
-            let magnet = Magnet::from_id20(self.info_hash, self.trackers, self.only_files.clone())
-                .to_string();
+            let magnet = Magnet::from_id20(self.info_hash, self.trackers, None).to_string();
             AddTorrent::from_url(magnet)
         };
 
@@ -118,7 +117,10 @@ mod tests {
 
     #[test]
     fn magnet_fallback_requires_source_tracker_provenance() -> anyhow::Result<()> {
-        let trackers = ["http://127.0.0.1:2/announce", "http://127.0.0.1:1/announce"];
+        let trackers = [
+            "http://127.0.0.1:2/announce?a=1+b%20c&tr=unexpected&b=2",
+            "http://127.0.0.1:1/announce",
+        ];
         let legacy = serde_json::json!({
             "info_hash": Id20::new([42; 20]).as_string(),
             "trackers": trackers,
@@ -131,6 +133,8 @@ mod tests {
 
         let mut marked = legacy;
         marked["trackers_are_source_urls"] = true.into();
+        let selection: Vec<_> = (0..=Magnet::MAX_SELECTIONS).collect();
+        marked["only_files"] = serde_json::to_value(&selection)?;
         let torrent: SerializedTorrent = serde_json::from_value(marked)?;
         let (source, options) = torrent.into_add_torrent()?;
         let AddTorrent::Url(magnet) = source else {
@@ -138,6 +142,8 @@ mod tests {
         };
         assert_eq!(Magnet::parse(&magnet)?.trackers, trackers);
         assert!(options.trackers.is_none());
+        assert_eq!(options.only_files, Some(selection));
+        assert_eq!(Magnet::parse(&magnet)?.get_select_only(), None);
         Ok(())
     }
 }

@@ -17,6 +17,8 @@ pub struct Magnet {
 pub enum MagnetError {
     #[error("magnet link has neither v1 (btih) nor v2 (btmh) info hash")]
     NoInfoHash,
+    #[error("magnet file selection exceeds the entry limit")]
+    SelectionLimit,
 }
 
 impl Magnet {
@@ -61,6 +63,18 @@ impl Magnet {
 
     /// Parse a magnet link.
     pub fn parse(url: &str) -> anyhow::Result<Magnet> {
+        Self::parse_with_selection_limit(url, Self::MAX_SELECTIONS)
+    }
+
+    /// Bound cumulative BEP 53 expansion, including duplicate so parameters.
+    pub const MAX_SELECTIONS: usize = 65_536;
+
+    pub fn selection_count(&self) -> usize {
+        self.select_only.as_ref().map_or(0, Vec::len)
+    }
+
+    pub fn parse_with_selection_limit(url: &str, limit: usize) -> anyhow::Result<Magnet> {
+        let limit = limit.min(Self::MAX_SELECTIONS);
         if url.len() == 40
             && let Ok(id20) = Id20::from_str(url)
         {
@@ -111,12 +125,21 @@ impl Magnet {
                             let maybe_start_idx: Result<usize, _> = start.parse();
                             let maybe_end_idx: Result<usize, _> = end.parse();
                             if let (Ok(start_idx), Ok(end_idx)) = (maybe_start_idx, maybe_end_idx) {
+                                if end_idx < start_idx {
+                                    continue;
+                                }
+                                if end_idx - start_idx >= limit - files.len() {
+                                    return Err(MagnetError::SelectionLimit.into());
+                                }
                                 files.extend(start_idx..=end_idx);
                             }
                         } else {
                             // Handling single file index
                             let idx = file_desc.parse();
                             if let Ok(idx) = idx {
+                                if files.len() == limit {
+                                    return Err(MagnetError::SelectionLimit.into());
+                                }
                                 files.push(idx);
                             }
                         }
@@ -165,7 +188,11 @@ impl std::fmt::Display for Magnet {
         }
         for tracker in self.trackers.iter() {
             write_ampersand(f)?;
-            write!(f, "tr={tracker}")?;
+            write!(
+                f,
+                "tr={}",
+                url::form_urlencoded::byte_serialize(tracker.as_bytes()).collect::<String>()
+            )?;
         }
         if let Some(select_only) = &self.select_only
             && !select_only.is_empty()
@@ -190,6 +217,22 @@ mod tests {
     use crate::Id20;
 
     use super::Magnet;
+
+    #[test]
+    fn bounds_combined_selection_before_expanding_ranges() {
+        let prefix = "magnet:?xt=urn:btih:a621779b5e3d486e127c3efbca9b6f8d135f52e5";
+        let uri = format!("{prefix}&so=7,3-4&so=8-7,9");
+        assert_eq!(
+            Magnet::parse_with_selection_limit(&uri, 4)
+                .unwrap()
+                .get_select_only(),
+            Some(vec![7, 3, 4, 9])
+        );
+        assert!(Magnet::parse_with_selection_limit(&uri, 3).is_err());
+        assert!(Magnet::parse_with_selection_limit(&uri, 2).is_err());
+        assert!(Magnet::parse(&format!("{prefix}&so=0-{}", usize::MAX)).is_err());
+        assert!(Magnet::parse(&format!("{prefix}&so=0-65535&so=0")).is_err());
+    }
 
     #[test]
     fn test_parse_magnet_as_url() {

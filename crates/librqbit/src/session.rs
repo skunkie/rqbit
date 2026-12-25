@@ -183,6 +183,8 @@ pub struct Session {
     reqwest_client: reqwest::Client,
     http_tracker_client: reqwest::Client,
     udp_tracker_client: Option<UdpTrackerClient>,
+    peer_info_buffers: Option<crate::peer_info_reader::PeerInfoBudget>,
+    peer_info_check: Option<PeerInfoCheck>,
     pub(crate) network_gate: Option<Arc<librqbit_core::spawn_utils::NetworkGate>>,
     disable_trackers: bool,
 
@@ -547,6 +549,9 @@ impl Default for DhtSessionConfig {
     }
 }
 
+/// Inspect verified BEP 9 info bytes before allocating files and path components.
+pub type PeerInfoCheck = Arc<dyn Fn(&[u8]) -> anyhow::Result<()> + Send + Sync>;
+
 pub struct SessionOptions {
     #[cfg(test)]
     pub(crate) no_udp_client: bool,
@@ -559,6 +564,10 @@ pub struct SessionOptions {
     /// Add torrents from bytes or magnets. Direct HTTP and HTTPS torrent URLs
     /// are rejected even when the gate is open.
     pub network_gate: Option<Arc<librqbit_core::spawn_utils::NetworkGate>>,
+    /// Reject a magnet lookup before decoding the first hash-verified response.
+    pub peer_info_check: Option<PeerInfoCheck>,
+    /// Shared limit for concurrent BEP 9 downloads across all magnet lookups.
+    pub peer_info_buffer_bytes: Option<usize>,
     /// DHT configuration. Set to None to disable DHT entirely.
     /// Defaults to DHT enabled with persistence.
     pub dht: Option<DhtSessionConfig>,
@@ -631,6 +640,8 @@ impl Default for SessionOptions {
             dht: Some(DhtSessionConfig::default()),
             bind_device_name: None,
             network_gate: None,
+            peer_info_check: None,
+            peer_info_buffer_bytes: None,
             #[cfg(test)]
             no_udp_client: false,
             disable_trackers: false,
@@ -993,6 +1004,8 @@ impl Session {
                 concurrent_initialize_semaphore: Arc::new(tokio::sync::Semaphore::new(0)),
                 udp_tracker_client,
                 network_gate: opts.network_gate,
+                peer_info_check: opts.peer_info_check,
+                peer_info_buffers: opts.peer_info_buffer_bytes.map(crate::peer_info_reader::PeerInfoBudget::new),
                 ratelimits: Limits::new(opts.ratelimits),
                 ipv4_only: opts.ipv4_only,
                 trackers: watch::Sender::new(opts.trackers),
@@ -2363,7 +2376,7 @@ impl Session {
         match read_metainfo_from_peer_receiver(
             self.peer_id,
             info_hash,
-            Default::default(),
+            self.peer_info_buffers.clone(),
             peer_rx,
             Some(self.merge_peer_opts(peer_opts)),
             self.connector.clone(),
@@ -2372,18 +2385,22 @@ impl Session {
         .await
         {
             ReadMetainfoResult::Found {
-                info,
                 info_bytes,
                 rx,
                 seen,
             } => {
+                let crate::peer_info_reader::PeerInfo {
+                    bytes: info_bytes,
+                    _permit,
+                } = info_bytes;
+                let info = decode_peer_info(&info_bytes, self.peer_info_check.as_ref())?;
                 trace!(?info, "received result from DHT");
                 let info = info.validate()?;
                 Ok(ResolveMagnetResult {
                     metadata: TorrentMetadata::new(
                         info,
                         torrent_file_from_info_bytes(info_bytes.as_ref(), trackers)?,
-                        info_bytes.0,
+                        info_bytes,
                     )?,
                     peer_rx: rx,
                     seen_peers: {
@@ -2626,6 +2643,36 @@ async fn gated_sessions_do_not_start_ungated_transports() -> anyhow::Result<()> 
             .is_err()
     );
     Ok(())
+}
+
+fn decode_peer_info(
+    bytes: &bytes::Bytes,
+    check: Option<&PeerInfoCheck>,
+) -> anyhow::Result<librqbit_core::torrent_metainfo::TorrentMetaV1Info<ByteBufOwned>> {
+    if let Some(check) = check {
+        check(bytes)?;
+    }
+    let info = bencode::from_bytes::<
+        librqbit_core::torrent_metainfo::TorrentMetaV1Info<buffers::ByteBuf>,
+    >(bytes)
+    .map_err(|error| error.into_kind())?;
+    Ok(info.clone_to_owned(Some(bytes)))
+}
+
+#[test]
+fn peer_info_rejection_precedes_typed_decode() {
+    let bytes = bytes::Bytes::from_static(b"de");
+    let check: PeerInfoCheck = Arc::new(|raw| {
+        assert_eq!(raw, b"de");
+        anyhow::bail!("budget exceeded")
+    });
+    assert_eq!(
+        decode_peer_info(&bytes, Some(&check))
+            .unwrap_err()
+            .to_string(),
+        "budget exceeded"
+    );
+    assert!(decode_peer_info(&bytes, None).is_err());
 }
 
 #[tokio::test]
