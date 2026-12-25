@@ -14,7 +14,7 @@ use futures::Stream;
 use librqbit_core::{Id20, spawn_utils::spawn_with_cancel};
 use librqbit_dualstack_sockets::{BindDevice, MulticastUdpSocket};
 use parking_lot::RwLock;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, debug_span, trace};
 
@@ -56,7 +56,7 @@ impl RateLimiter {
 }
 
 struct Announce {
-    tx: UnboundedSender<SocketAddr>,
+    tx: Sender<SocketAddr>,
     port: Option<u16>,
     last_reply_ipv4: RateLimiter,
     last_reply_ipv6: RateLimiter,
@@ -172,7 +172,8 @@ cookie: {cookie}\r
             let mut addr = addr;
             addr.set_port(bts.port);
 
-            return_if_none!(announce.tx.send(addr).ok());
+            // One stalled torrent must not block the shared multicast socket.
+            return_if_none!(announce.tx.try_send(addr).ok());
 
             let announce_port = return_if_none!(announce.port);
 
@@ -237,11 +238,11 @@ cookie: {cookie}\r
         // 1. Periodically announce the torrent.
         // 2. Stream back the results from received messages.
 
-        let (tx, rx) = unbounded_channel::<SocketAddr>();
+        let (tx, rx) = channel::<SocketAddr>(128);
 
         struct AddrStream {
             info_hash: Id20,
-            rx: UnboundedReceiver<SocketAddr>,
+            rx: Receiver<SocketAddr>,
             lsd: LocalServiceDiscovery,
         }
 

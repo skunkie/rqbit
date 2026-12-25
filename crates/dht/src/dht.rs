@@ -39,7 +39,7 @@ use librqbit_dualstack_sockets::{BindDevice, BindOpts, UdpSocket};
 use parking_lot::RwLock;
 
 use serde::Serialize;
-use tokio::sync::mpsc::{Receiver, Sender, UnboundedSender, channel, unbounded_channel};
+use tokio::sync::mpsc::{Receiver, Sender, channel, unbounded_channel};
 
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, debug_span, error, info, trace, warn};
@@ -83,7 +83,7 @@ struct SendPermit {
     request: Option<CancellationToken>,
     deadline: tokio::time::Instant,
     generation: Option<u64>,
-    owner: Option<UnboundedSender<SocketAddr>>,
+    owner: Option<Sender<SocketAddr>>,
 }
 
 impl SendPermit {
@@ -259,21 +259,33 @@ struct RecursiveRequest<C: RecursiveRequestCallbacks> {
     request: Request,
     dht: Arc<DhtState>,
     useful_nodes: RwLock<Vec<MaybeUsefulNode>>,
-    peer_tx: tokio::sync::mpsc::UnboundedSender<SocketAddr>,
+    peer_tx: Sender<SocketAddr>,
     node_tx: tokio::sync::mpsc::UnboundedSender<(Option<Id20>, SocketAddr, usize)>,
     callbacks: C,
 }
 
+const PEER_BACKLOG: usize = 256;
+
+// UDP announcements are hints. Never retain a blocked producer and its
+// entire response when the consumer stops polling either address family.
+fn offer_peer(tx: &Sender<SocketAddr>, peer: SocketAddr) -> crate::Result<()> {
+    use tokio::sync::mpsc::error::TrySendError;
+    match tx.try_send(peer) {
+        Ok(()) | Err(TrySendError::Full(_)) => Ok(()),
+        Err(TrySendError::Closed(_)) => Err(Error::ReceiverDead),
+    }
+}
+
 pub struct RequestPeersStream {
-    rx: tokio::sync::mpsc::UnboundedReceiver<SocketAddr>,
+    rx: Receiver<SocketAddr>,
     cancel_join_handle_v4: tokio::task::JoinHandle<()>,
     cancel_join_handle_v6: tokio::task::JoinHandle<()>,
 }
 
 impl RequestPeersStream {
     fn new(dht: Arc<DhtState>, info_hash: Id20, announce_port: Option<u16>) -> Self {
-        let (peer_tx, peer_rx) = unbounded_channel();
-        let make = |is_v4: bool, dht: Arc<DhtState>, peer_tx: UnboundedSender<SocketAddr>| {
+        let (peer_tx, peer_rx) = channel(PEER_BACKLOG);
+        let make = |is_v4: bool, dht: Arc<DhtState>, peer_tx: Sender<SocketAddr>| {
             let (node_tx, node_rx) = unbounded_channel();
             let rp = Arc::new(RecursiveRequest {
                 max_depth: 4,
@@ -339,7 +351,7 @@ impl RecursiveRequest<RecursiveRequestCallbacksFindNodes> {
             dht,
             useful_nodes_limit: 32,
             useful_nodes: RwLock::new(Vec::new()),
-            peer_tx: unbounded_channel().0,
+            peer_tx: channel(1).0,
             node_tx,
             callbacks: RecursiveRequestCallbacksFindNodes {},
         };
@@ -523,7 +535,7 @@ impl<C: RecursiveRequestCallbacks> RecursiveRequest<C> {
 
         if let Some(peers) = response.values {
             for peer in peers {
-                self.peer_tx.send(peer.0).ok().ok_or(Error::ReceiverDead)?;
+                offer_peer(&self.peer_tx, peer.0)?;
             }
         }
 
@@ -662,6 +674,7 @@ pub struct DhtState {
 
     cancellation_token: CancellationToken,
 
+    worker: tokio_util::task::TaskTracker,
     pub(crate) peer_store: PeerStore,
 }
 
@@ -679,6 +692,7 @@ impl DhtState {
         let routing_table_v6 = routing_table_v6.unwrap_or_else(|| RoutingTable::new(id, None));
         Self {
             id,
+            worker: Default::default(),
             next_transaction_id: AtomicU64::new(0),
             inflight_by_transaction_id: Default::default(),
             routing_table_v4: RwLock::new(routing_table_v4),
@@ -692,7 +706,7 @@ impl DhtState {
         }
     }
 
-    fn permit(&self, owner: Option<UnboundedSender<SocketAddr>>) -> SendPermit {
+    fn permit(&self, owner: Option<Sender<SocketAddr>>) -> SendPermit {
         SendPermit {
             request: None,
             deadline: tokio::time::Instant::now() + RESPONSE_TIMEOUT,
@@ -723,7 +737,7 @@ impl DhtState {
         &self,
         request: Request,
         addr: SocketAddr,
-        owner: Option<UnboundedSender<SocketAddr>>,
+        owner: Option<Sender<SocketAddr>>,
     ) -> crate::Result<ResponseOrError> {
         self.rate_limiter.acquire_one().await;
         let (tid, message) = self.create_request(request, addr);
@@ -1589,30 +1603,42 @@ impl DhtState {
                 debug_span!("dht"),
                 "dht",
                 state.cancellation_token.clone(),
-                librqbit_core::spawn_utils::NetworkGate::run(config.network_gate, {
-                    let state = state.clone();
-                    async move {
-                        let worker = DhtWorker { dht: state };
-                        let bind_opts = BindOpts {
-                            device: bind_device.as_ref(),
-                            ..Default::default()
-                        };
-                        worker
-                            .start(
-                                socket,
-                                bind_opts,
-                                in_rx,
-                                &bootstrap_addrs,
-                                #[cfg(test)]
-                                None,
-                            )
-                            .await
-                    }
-                }),
+                state
+                    .worker
+                    .track_future(librqbit_core::spawn_utils::NetworkGate::run(
+                        config.network_gate,
+                        {
+                            let state = state.clone();
+                            async move {
+                                let worker = DhtWorker { dht: state };
+                                let bind_opts = BindOpts {
+                                    device: bind_device.as_ref(),
+                                    ..Default::default()
+                                };
+                                worker
+                                    .start(
+                                        socket,
+                                        bind_opts,
+                                        in_rx,
+                                        &bootstrap_addrs,
+                                        #[cfg(test)]
+                                        None,
+                                    )
+                                    .await
+                            }
+                        },
+                    )),
             );
+            state.worker.close();
             Ok(state)
         }
         .boxed()
+    }
+
+    /// Wait until the worker has released its bound socket.
+    pub async fn stop_and_wait(&self) {
+        self.cancellation_token.cancel();
+        self.worker.wait().await;
     }
 
     pub fn get_peers(
@@ -2021,7 +2047,7 @@ mod tests {
 fn queued_datagrams_require_the_same_policy_and_live_search() {
     let gate = NetworkGate::default();
     assert!(gate.open(gate.close()));
-    let (owner, stream) = unbounded_channel();
+    let (owner, stream) = channel(1);
     let permit = SendPermit {
         request: None,
         deadline: tokio::time::Instant::now() + RESPONSE_TIMEOUT,
@@ -2174,7 +2200,7 @@ mod send_tests {
     async fn search_drop_wakes_stalled_announce_without_socket_readiness() {
         let remote = (Ipv4Addr::LOCALHOST, 12345).into();
         let (dht, _rx) = state((Ipv4Addr::LOCALHOST, 0).into(), remote);
-        let (owner, stream) = unbounded_channel();
+        let (owner, stream) = channel(1);
         let permit = dht.permit(Some(owner));
         let (started, blocked) = tokio::sync::oneshot::channel();
         let writer = tokio::spawn(async move {
@@ -2195,7 +2221,7 @@ mod send_tests {
     async fn stalled_replies_and_announces_expire_from_enqueue_time() {
         let remote = (Ipv4Addr::LOCALHOST, 12345).into();
         let (dht, _rx) = state((Ipv4Addr::LOCALHOST, 0).into(), remote);
-        let (owner, _stream) = unbounded_channel();
+        let (owner, _stream) = channel(1);
         for search in [None, Some(owner)] {
             let permit = dht.permit(search);
             let send = permit.send_if_current(None, std::future::pending::<()>());
@@ -2212,7 +2238,7 @@ mod send_tests {
         for change in ["revoke", "close", "unchanged"] {
             let gate = NetworkGate::default();
             assert!(gate.open(gate.close()));
-            let (owner, stream) = unbounded_channel();
+            let (owner, stream) = channel(1);
             let permit = SendPermit {
                 request: None,
                 deadline: tokio::time::Instant::now() + RESPONSE_TIMEOUT,
@@ -2258,4 +2284,29 @@ mod send_tests {
             assert_eq!(&buf[..size], expected);
         }
     }
+}
+
+#[tokio::test]
+async fn stalled_peer_stream_bounds_both_producers_and_resumes_after_drain() {
+    let (tx, mut rx) = channel(PEER_BACKLOG);
+    let produce = |addr: SocketAddr| {
+        let producer = tx.clone();
+        tokio::spawn(async move {
+            for _ in 0..PEER_BACKLOG * 4 {
+                offer_peer(&producer, addr).unwrap();
+                tokio::task::yield_now().await;
+            }
+        })
+    };
+    let v4 = produce("127.0.0.1:1".parse().unwrap());
+    let v6 = produce("[::1]:1".parse().unwrap());
+    v4.await.unwrap();
+    v6.await.unwrap();
+    assert_eq!(rx.len(), PEER_BACKLOG);
+    while rx.try_recv().is_ok() {}
+    let next = "127.0.0.1:2".parse().unwrap();
+    offer_peer(&tx, next).unwrap();
+    assert_eq!(rx.try_recv().unwrap(), next);
+    drop(rx);
+    assert!(matches!(offer_peer(&tx, next), Err(Error::ReceiverDead)));
 }

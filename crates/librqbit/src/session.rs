@@ -1276,11 +1276,28 @@ impl Session {
     /// those of running torrents, which keep their other peer sources. A
     /// started DHT serves torrents as they start: when they are added or
     /// unpaused.
-    pub async fn set_dht(&self, config: Option<DhtSessionConfig>) -> anyhow::Result<()> {
+    pub async fn set_dht(self: &Arc<Self>, config: Option<DhtSessionConfig>) -> anyhow::Result<()> {
+        let task = {
+            // Serialize admission with terminal stop, but never let an
+            // abandoned caller hold the transition lock during shutdown.
+            let _admission = self.dht.read();
+            anyhow::ensure!(!self.cancellation_token.is_cancelled(), "session stopped");
+            let session = self.clone();
+            self.tasks.spawn(tracked(self.tasks.clone(), async move {
+                session.replace_dht(config).await
+            }))
+        };
+        task.await?
+    }
+
+    async fn replace_dht(&self, config: Option<DhtSessionConfig>) -> anyhow::Result<()> {
         let _change = self.dht_change.lock().await;
-        if let Some(previous) = self.dht.write().take() {
-            previous.cancellation_token().cancel();
+        anyhow::ensure!(!self.cancellation_token.is_cancelled(), "session stopped");
+        if let Some(previous) = self.get_dht() {
+            previous.stop_and_wait().await;
+            self.dht.write().take();
         }
+        anyhow::ensure!(!self.cancellation_token.is_cancelled(), "session stopped");
         let Some(config) = config else {
             return Ok(());
         };
@@ -1295,7 +1312,9 @@ impl Session {
             ),
         )
         .await?;
-        *self.dht.write() = Some(dht);
+        let mut current = self.dht.write();
+        anyhow::ensure!(!self.cancellation_token.is_cancelled(), "session stopped");
+        *current = Some(dht);
         Ok(())
     }
 
@@ -1347,6 +1366,7 @@ impl Session {
         // Fence publication before taking the snapshot. Pending magnets
         // have no registration yet and must observe shutdown independently.
         self.cancellation_token.cancel();
+        self.dht.write().take();
         let torrents = self
             .db
             .read()
@@ -2605,5 +2625,41 @@ async fn gated_sessions_do_not_start_ungated_transports() -> anyhow::Result<()> 
             .await
             .is_err()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn dht_replacement_releases_the_socket_and_respects_terminal_stop() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let session = Session::new_with_opts(
+        dir.path().into(),
+        SessionOptions {
+            network_gate: Some(Arc::default()),
+            ipv4_only: true,
+            dht: None,
+            listen: None,
+            disable_local_service_discovery: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let config = |port| {
+        Some(DhtSessionConfig {
+            port,
+            bootstrap_addrs: Some(vec![]),
+            persistence: None,
+        })
+    };
+    session.set_dht(config(None)).await?;
+    let addr = session.get_dht().unwrap().listen_addr();
+    session.set_dht(config(Some(addr.port()))).await?;
+    session.set_dht(None).await?;
+    drop(std::net::UdpSocket::bind(addr)?);
+    session.set_dht(config(None)).await?;
+    let mut retained = std::pin::pin!(session.set_dht(None));
+    tokio::select! {biased; _ = &mut retained => panic!("transition should yield"), _ = std::future::ready(()) => {}}
+    tokio::time::timeout(Duration::from_secs(3), session.stop()).await?;
+    assert!(session.set_dht(config(None)).await.is_err());
+    assert!(session.get_dht().is_none());
     Ok(())
 }
